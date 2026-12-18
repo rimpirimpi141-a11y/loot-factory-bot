@@ -1,0 +1,133 @@
+import { getOwnerId, isAdmin } from './db';
+import {
+  handleAdminCallback,
+  handleAdminTextInput,
+  openAdminPanel,
+} from './handlers/admin';
+import {
+  computeInternalSecret,
+  processBroadcastTick,
+  resumeAnyRunningBroadcast,
+} from './handlers/broadcast';
+import {
+  handleStartCommand,
+  handleUserCallback,
+  handleUserTextAction,
+} from './handlers/user';
+import { handleGetVerify, handlePostVerifyDevice } from './handlers/verify';
+import { Env, TelegramUpdate } from './types';
+
+export default {
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx: ExecutionContext
+  ): Promise<Response> {
+    const url = new URL(request.url);
+    const { pathname } = url;
+
+    // 1. Health / Root summary
+    if (request.method === 'GET' && (pathname === '/' || pathname === '/health')) {
+      return Response.json({
+        ok: true,
+        service: env.BOT_NAME || 'Loot Factory',
+        ownerId: getOwnerId(env),
+        routes: ['/webhook', '/verify', '/api/verify-device'],
+      });
+    }
+
+    // 2. Device Fingerprinting Verification Web / Mini App
+    if (request.method === 'GET' && pathname === '/verify') {
+      return handleGetVerify(request);
+    }
+
+    // 3. Server-side Device Verification & Cluster Tracking API
+    if (request.method === 'POST' && pathname === '/api/verify-device') {
+      return handlePostVerifyDevice(request, env);
+    }
+
+    // 4. Internal Self-Chaining Broadcast Cursor Tick
+    if (request.method === 'POST' && pathname === '/internal/broadcast-tick') {
+      const provided = request.headers.get('X-Broadcast-Secret') || '';
+      const expected = await computeInternalSecret(env.BOT_TOKEN);
+      if (provided !== expected) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      const { jobId } = (await request.json()) as { jobId?: number };
+      if (jobId) {
+        ctx.waitUntil(processBroadcastTick(env, ctx, url.origin, Number(jobId)));
+      }
+      return Response.json({ ok: true });
+    }
+
+    // 5. Telegram Bot Webhook Endpoint
+    if (request.method === 'POST' && pathname === '/webhook') {
+      if (env.WEBHOOK_SECRET) {
+        const headerSecret = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
+        if (headerSecret !== env.WEBHOOK_SECRET) {
+          return new Response('Forbidden', { status: 403 });
+        }
+      }
+
+      try {
+        const update = (await request.json()) as TelegramUpdate;
+
+        if (update.message) {
+          const msg = update.message;
+          // Only process private chats for bot interaction
+          if (msg.chat.type === 'private') {
+            const text = (msg.text || '').trim();
+
+            if (text.startsWith('/start')) {
+              const arg = text.split(/\s+/)[1];
+              await handleStartCommand(env, msg, url.origin, arg);
+            } else if (text === '/admin' || text === 'Admin Panel') {
+              if (msg.from) {
+                await openAdminPanel(env, msg.chat.id, msg.from.id);
+              }
+            } else {
+              // Check pending admin input first, then normal user buttons/actions
+              const handledByAdmin =
+                msg.from && (await isAdmin(env.DB, env, msg.from.id))
+                  ? await handleAdminTextInput(env, ctx, msg, url.origin)
+                  : false;
+
+              if (!handledByAdmin) {
+                await handleUserTextAction(env, msg, url.origin);
+              }
+            }
+          }
+        } else if (update.callback_query) {
+          const cb = update.callback_query;
+          const handledAdmin = await handleAdminCallback(env, ctx, cb, url.origin);
+          if (!handledAdmin) {
+            await handleUserCallback(env, cb, url.origin);
+          }
+        }
+
+        return Response.json({ ok: true });
+      } catch (err) {
+        console.error('Webhook processing error:', err);
+        return Response.json({ ok: true }); // Acknowledge 200 to prevent Telegram retry storm
+      }
+    }
+
+    return new Response('Not Found', { status: 404 });
+  },
+
+  /**
+   * Cron Dead-Man's-Switch Recovery:
+   * Automatically resumes any `running` broadcast_jobs cursor if a long 429 retry_after
+   * pause elapsed or an isolate restarted mid-delivery.
+   */
+  async scheduled(
+    _event: ScheduledEvent,
+    env: Env,
+    ctx: ExecutionContext
+  ): Promise<void> {
+    const fallbackOrigin = env.VERIFY_APP_URL
+      ? new URL(env.VERIFY_APP_URL).origin
+      : 'https://loot-factory-bot.workers.dev';
+    ctx.waitUntil(resumeAnyRunningBroadcast(env, ctx, fallbackOrigin));
+  },
+};

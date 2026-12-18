@@ -1,0 +1,6 @@
+{
+  "name": "Loot Factory",
+  "description": "Production Cloudflare Workers Telegram Bot with D1 storage, Bot API 9.4 styled keyboards, resumable broadcast engine, and built-in Device Fingerprinting Verification Mini App.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

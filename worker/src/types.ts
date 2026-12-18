@@ -1,0 +1,182 @@
+export interface Env {
+  DB: D1Database;
+  BOT_TOKEN: string;
+  BOT_NAME?: string;
+  OWNER_ID?: string;
+  LOGS_GROUP_ID?: string;
+  FORCE_CHANNELS?: string;
+  VERIFY_APP_URL?: string;
+  WEBHOOK_SECRET?: string;
+}
+
+export const LOCKED_OWNER_ID = 8838351233;
+export const LOCKED_LOGS_GROUP_ID = '-5448192668';
+
+/**
+ * Telegram Bot API 9.4 Button Color Styles
+ * Supported on both Reply KeyboardButton and InlineKeyboardButton:
+ * - "primary" -> Accent blue action button
+ * - "success" -> Emerald green positive/reward button
+ * - "danger"  -> Crimson red admin/destructive/alert button
+ */
+export type BotApi94ButtonStyle = 'primary' | 'success' | 'danger';
+
+export interface StyledKeyboardButton {
+  text: string;
+  style?: BotApi94ButtonStyle;
+  web_app?: { url: string };
+}
+
+export interface StyledInlineKeyboardButton {
+  text: string;
+  callback_data?: string;
+  url?: string;
+  web_app?: { url: string };
+  style?: BotApi94ButtonStyle;
+}
+
+export type ReplyMarkup =
+  | {
+      keyboard: StyledKeyboardButton[][];
+      resize_keyboard?: boolean;
+      one_time_keyboard?: boolean;
+      is_persistent?: boolean;
+      input_field_placeholder?: string;
+    }
+  | {
+      inline_keyboard: StyledInlineKeyboardButton[][];
+    }
+  | {
+      remove_keyboard: true;
+    };
+
+export interface TelegramUser {
+  id: number;
+  is_bot?: boolean;
+  first_name: string;
+  last_name?: string;
+  username?: string;
+  language_code?: string;
+}
+
+export interface TelegramChat {
+  id: number;
+  type: 'private' | 'group' | 'supergroup' | 'channel';
+  title?: string;
+  username?: string;
+}
+
+export interface TelegramMessage {
+  message_id: number;
+  from?: TelegramUser;
+  chat: TelegramChat;
+  date: number;
+  text?: string;
+  caption?: string;
+  web_app_data?: {
+    data: string;
+    button_text: string;
+  };
+}
+
+export interface TelegramCallbackQuery {
+  id: string;
+  from: TelegramUser;
+  message?: TelegramMessage;
+  data?: string;
+}
+
+export interface TelegramUpdate {
+  update_id: number;
+  message?: TelegramMessage;
+  callback_query?: TelegramCallbackQuery;
+}
+
+export interface BotSettings {
+  signup_bonus: number;
+  refer_bonus: number;
+  min_withdraw: number;
+  daily_bonus: number;
+  logs_enabled: boolean;
+  logs_channel_id: string;
+  strict_force_join: boolean;
+}
+
+export interface UserRow {
+  user_id: number;
+  username: string | null;
+  first_name: string | null;
+  referred_by: number | null;
+  balance: number;
+  total_earned: number;
+  total_withdrawn: number;
+  referral_count: number;
+  upi_id: string | null;
+  channel_verified: number;
+  device_verified: number;
+  signup_credited: number;
+  refer_credited: number;
+  device_hash: string | null;
+  is_banned: number;
+  pending_action: string | null;
+  last_bonus_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DeviceRow {
+  device_hash: string;
+  first_uid: number;
+  account_count: number;
+  linked_uids: string;
+  is_flagged: number;
+  is_banned: number;
+  signals_json: string | null;
+  last_seen_at: number;
+  created_at: number;
+}
+
+export interface ForceChannelRow {
+  channel_id: string;
+  title: string | null;
+  invite_link: string | null;
+  is_active: number;
+}
+
+export interface WithdrawalRow {
+  id: number;
+  user_id: number;
+  amount: number;
+  upi_id: string;
+  status: 'pending' | 'paid' | 'rejected';
+  processed_by: number | null;
+  note: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface GiftCodeRow {
+  code: string;
+  amount: number;
+  max_uses: number;
+  used_count: number;
+  is_active: number;
+  created_by: number | null;
+  created_at: number;
+}
+
+export interface BroadcastJobRow {
+  id: number;
+  admin_id: number;
+  message_html: string;
+  status: 'running' | 'paused' | 'cancelled' | 'completed';
+  last_user_id: number;
+  total_users: number;
+  sent_count: number;
+  blocked_count: number;
+  deactivated_count: number;
+  failed_count: number;
+  next_retry_at: number;
+  created_at: number;
+  updated_at: number;
+}

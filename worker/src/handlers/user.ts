@@ -1,0 +1,638 @@
+import {
+  createWithdrawalRequest,
+  ensureUser,
+  getActiveForceChannels,
+  getOwnerId,
+  getSettings,
+  getUser,
+  redeemGiftCode,
+  setPendingAction,
+  tryCreditVerificationRewards,
+} from '../db';
+import {
+  answerCallbackQuery,
+  checkChannelMembership,
+  deleteMessage,
+  editMessageText,
+  escapeHtml,
+  maskUpi,
+  sendMessage,
+  sendPublicLog,
+  sleep,
+} from '../telegram';
+import { Env, TelegramCallbackQuery, TelegramMessage, UserRow } from '../types';
+import {
+  buildUserReplyKeyboard,
+  buildVerifyGateInlineKeyboard,
+  formatBalanceCard,
+  formatReferCard,
+  formatWelcomeCard,
+} from '../ui';
+
+let cachedBotUsername: string | null = null;
+
+export async function getBotUsername(botToken: string): Promise<string> {
+  if (cachedBotUsername) return cachedBotUsername;
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`);
+    const data = (await res.json()) as {
+      ok: boolean;
+      result?: { username?: string };
+    };
+    if (data.ok && data.result?.username) {
+      cachedBotUsername = data.result.username;
+      return cachedBotUsername;
+    }
+  } catch {
+    // fallback
+  }
+  return 'LootFactoryBot';
+}
+
+export function resolveVerifyUrl(env: Env, origin: string, userId: number): string {
+  const base = (env.VERIFY_APP_URL || `${origin.replace(/\/$/, '')}/verify`).trim();
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}uid=${userId}`;
+}
+
+export async function syncChannelVerification(
+  env: Env,
+  user: UserRow
+): Promise<{
+  allJoined: boolean;
+  missingCount: number;
+  channels: Awaited<ReturnType<typeof getActiveForceChannels>>;
+}> {
+  const channels = await getActiveForceChannels(env.DB, env);
+  const check = await checkChannelMembership(env.BOT_TOKEN, channels, user.user_id);
+
+  const newVal = check.allJoined ? 1 : 0;
+  if (newVal !== user.channel_verified) {
+    await env.DB.prepare(
+      'UPDATE users SET channel_verified = ?, updated_at = unixepoch() WHERE user_id = ?'
+    )
+      .bind(newVal, user.user_id)
+      .run();
+  }
+
+  return {
+    allJoined: check.allJoined,
+    missingCount: check.missing.length,
+    channels,
+  };
+}
+
+/**
+ * /start Live 3-Frame Emoji-Only Animation + High-Craft Welcome Card + Bot API 9.4 Keyboard
+ */
+export async function handleStartCommand(
+  env: Env,
+  msg: TelegramMessage,
+  origin: string,
+  startArg?: string
+): Promise<void> {
+  const from = msg.from;
+  if (!from) return;
+
+  const referredBy =
+    startArg && /^\d+$/.test(startArg.trim()) ? Number(startArg.trim()) : null;
+
+  const { user, isNew } = await ensureUser(env.DB, {
+    userId: from.id,
+    username: from.username || null,
+    firstName: from.first_name || null,
+    referredBy,
+  });
+
+  if (user.is_banned === 1) {
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🚫 <b>𝐀𝐜𝐜𝐨𝐮𝐧𝐭 𝐑𝐞𝐬𝐭𝐫𝐢𝐜𝐭𝐞𝐝</b>\n\n` +
+        `<blockquote>🆔 <b>UID:</b> <code>${user.user_id}</code></blockquote>\n` +
+        `<i>Aapka account anti-abuse rules ke under suspend kiya gaya hai.</i>`
+    );
+    return;
+  }
+
+  // 3-frame emoji-only pacing via sendMessage + 2 editMessageText calls (NO % bars)
+  const anim = await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚙️');
+  if (anim.ok && anim.result?.message_id) {
+    const animMsgId = anim.result.message_id;
+    await sleep(360);
+    await editMessageText(env.BOT_TOKEN, msg.chat.id, animMsgId, '⚙️ ⚡');
+    await sleep(360);
+    await editMessageText(env.BOT_TOKEN, msg.chat.id, animMsgId, '🏭 💸 🔥');
+    await sleep(280);
+    await deleteMessage(env.BOT_TOKEN, msg.chat.id, animMsgId);
+  }
+
+  const sync = await syncChannelVerification(env, user);
+  const refreshed = (await getUser(env.DB, user.user_id)) || user;
+  const rewards = await tryCreditVerificationRewards(env.DB, env, user.user_id);
+  const finalUser = (await getUser(env.DB, user.user_id)) || refreshed;
+  const settings = await getSettings(env.DB, env);
+  const ownerId = getOwnerId(env);
+
+  if (isNew) {
+    await sendPublicLog(
+      env.DB,
+      env,
+      `🆕 <b>𝐍𝐞𝐰 𝐔𝐬𝐞𝐫 𝐉𝐨𝐢𝐧𝐞𝐝</b>\n` +
+        `<blockquote>` +
+        `🆔 <b>UID:</b> <code>${finalUser.user_id}</code>\n` +
+        `🔗 <b>Referred By:</b> ${finalUser.referred_by ? `<code>${finalUser.referred_by}</code>` : 'Direct'}` +
+        `</blockquote>`
+    );
+  }
+
+  if (rewards.referCreditedNow && rewards.referrerId) {
+    await sendMessage(
+      env.BOT_TOKEN,
+      rewards.referrerId,
+      `💸 <b>𝐑𝐞𝐟𝐞𝐫𝐫𝐚𝐥 𝐏𝐚𝐲𝐨𝐮𝐭 • +₹${rewards.referAmount}</b>\n\n` +
+        `<i>Aapke invite ne verification clear kar liya!</i>\n` +
+        `<blockquote>👤 <b>Referred UID:</b> <code>${finalUser.user_id}</code>\n💰 <b>Earned:</b> <b>+₹${rewards.referAmount}</b></blockquote>`
+    );
+    await sendPublicLog(
+      env.DB,
+      env,
+      `🤝 <b>𝐕𝐞𝐫𝐢𝐟𝐢𝐞𝐝 𝐑𝐞𝐟𝐞𝐫𝐫𝐚𝐥 𝐏𝐚𝐲𝐨𝐮𝐭</b>\n` +
+        `<blockquote>` +
+        `👤 <b>Referrer UID:</b> <code>${rewards.referrerId}</code>\n` +
+        `🆕 <b>New User UID:</b> <code>${finalUser.user_id}</code>\n` +
+        `💸 <b>Credited:</b> ₹${rewards.referAmount}` +
+        `</blockquote>`
+    );
+  }
+
+  await sendMessage(
+    env.BOT_TOKEN,
+    msg.chat.id,
+    formatWelcomeCard(finalUser, settings, sync.missingCount),
+    {
+      reply_markup: buildUserReplyKeyboard(finalUser.user_id, ownerId),
+    }
+  );
+
+  if (finalUser.channel_verified !== 1 || finalUser.device_verified !== 1) {
+    const verifyUrl = resolveVerifyUrl(env, origin, finalUser.user_id);
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🛡️ <b>𝐕𝐞𝐫𝐢𝐟𝐢𝐜𝐚𝐭𝐢𝐨𝐧 𝐆𝐚𝐭𝐞</b>\n\n` +
+        `<i>Sirf 30 seconds lagenge — dono checks clear hote hi <b>₹${settings.signup_bonus} Signup Bonus</b> automatically wallet mein aa jayega:</i>\n\n` +
+        `<blockquote>` +
+        `1️⃣ <b>Channel Join:</b> ${finalUser.channel_verified ? '✅ Cleared' : '⏳ Pending'}\n` +
+        `2️⃣ <b>Device Shield Mini App:</b> ${finalUser.device_verified ? '✅ Cleared' : '🛡️ Pending'}` +
+        `</blockquote>`,
+      {
+        reply_markup: buildVerifyGateInlineKeyboard(
+          sync.channels,
+          verifyUrl,
+          finalUser.channel_verified === 1,
+          finalUser.device_verified === 1
+        ),
+      }
+    );
+  }
+}
+
+export async function handleUserTextAction(
+  env: Env,
+  msg: TelegramMessage,
+  origin: string
+): Promise<boolean> {
+  const from = msg.from;
+  const text = (msg.text || '').trim();
+  if (!from || !text) return false;
+
+  const { user } = await ensureUser(env.DB, {
+    userId: from.id,
+    username: from.username || null,
+    firstName: from.first_name || null,
+  });
+
+  if (user.is_banned === 1) {
+    await sendMessage(env.BOT_TOKEN, msg.chat.id, '🚫 Account suspended.');
+    return true;
+  }
+
+  const settings = await getSettings(env.DB, env);
+
+  if (user.pending_action === 'awaiting_gift_code') {
+    await setPendingAction(env.DB, user.user_id, null);
+    if (text.toLowerCase() === 'cancel') {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '❌ <i>Gift code claim cancelled.</i>');
+      return true;
+    }
+    const res = await redeemGiftCode(env.DB, user.user_id, text);
+    if (!res.ok) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `❌ <b>𝐆𝐢𝐟𝐭 𝐂𝐨𝐝𝐞 𝐑𝐞𝐣𝐞𝐜𝐭𝐞𝐝</b>\n\n` +
+          `<blockquote>🏷️ <b>Code:</b> <code>${escapeHtml(text.toUpperCase())}</code>\n⚠️ <b>Reason:</b> ${escapeHtml(res.error)}</blockquote>`
+      );
+      return true;
+    }
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🎁 <b>𝐆𝐢𝐟𝐭 𝐃𝐫𝐨𝐩 𝐔𝐧𝐥𝐨𝐜𝐤𝐞𝐝!</b>\n\n` +
+        `<i>Kya baat hai — code bilkul genuine tha!</i>\n\n` +
+        `<blockquote>` +
+        `🏷️ <b>Gift Code:</b> <code>${escapeHtml(text.toUpperCase())}</code>\n` +
+        `💰 <b>Wallet Credit:</b> <b>+₹${Number(res.amount).toFixed(2)}</b>\n` +
+        `💵 <b>Updated Balance:</b> <b>₹${(user.balance + Number(res.amount)).toFixed(2)}</b>` +
+        `</blockquote>`
+    );
+    return true;
+  }
+
+  if (user.pending_action === 'awaiting_upi') {
+    await setPendingAction(env.DB, user.user_id, null);
+    if (!/^[a-zA-Z0-9.\-_]{2,}@[a-zA-Z]{2,}$/.test(text)) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `⚠️ <b>Invalid UPI Format</b>\n\nValid format example: <code>rahul@okaxis</code>`
+      );
+      return true;
+    }
+    await env.DB.prepare(
+      'UPDATE users SET upi_id = ?, updated_at = unixepoch() WHERE user_id = ?'
+    )
+      .bind(text, user.user_id)
+      .run();
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ <b>𝐔𝐏𝐈 𝐈𝐃 𝐋𝐢𝐧𝐤𝐞𝐝!</b>\n\n` +
+        `<blockquote>📲 <b>Saved UPI:</b> <code>${escapeHtml(text)}</code></blockquote>\n` +
+        `<i>Ab <b>Wallet</b> dabake instant withdrawal queue mein lagao!</i>`
+    );
+    return true;
+  }
+
+  if (user.pending_action === 'awaiting_withdraw_amount') {
+    await setPendingAction(env.DB, user.user_id, null);
+    const amt = Number(text);
+    if (!Number.isFinite(amt) || amt < settings.min_withdraw) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `⚠️ <b>Minimum Withdrawal ₹${settings.min_withdraw}</b>\n\n<i>Kam se kam ₹${settings.min_withdraw} enter karein.</i>`
+      );
+      return true;
+    }
+    if (!user.upi_id) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Pehle apna UPI ID save karo.');
+      return true;
+    }
+    if (user.channel_verified !== 1 || user.device_verified !== 1) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        '🔒 Withdrawal ke liye Channel + Device Verification complete hona zaroori hai.'
+      );
+      return true;
+    }
+
+    const sync = await syncChannelVerification(env, user);
+    if (!sync.allJoined) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `📢 <b>𝐅𝐨𝐫𝐜𝐞-𝐉𝐨𝐢𝐧 𝐑𝐞-𝐜𝐡𝐞𝐜𝐤 𝐅𝐚𝐢𝐥𝐞𝐝!</b>\n\n` +
+          `<i>Aapne ek required channel leave kar diya hai. Pehle wapas join karein, phir withdrawal request dalein.</i>`
+      );
+      return true;
+    }
+
+    const wd = await createWithdrawalRequest(env.DB, user.user_id, amt, user.upi_id);
+    if (!wd.ok) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, `❌ ${escapeHtml(wd.error)}`);
+      return true;
+    }
+
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🏦 <b>𝐖𝐢𝐭𝐡𝐝𝐫𝐚𝐰𝐚𝐥 𝐐𝐮𝐞𝐮𝐞𝐝 (#${wd.withdrawalId})</b>\n\n` +
+        `<i>Aapki payout request priority queue mein lag chuki hai!</i>\n\n` +
+        `<blockquote>` +
+        `🆔 <b>UID:</b> <code>${user.user_id}</code>\n` +
+        `💵 <b>Amount:</b> <b>₹${amt.toFixed(2)}</b>\n` +
+        `📲 <b>UPI ID:</b> <code>${escapeHtml(user.upi_id)}</code>\n` +
+        `⏳ <b>Status:</b> Pending Admin Review` +
+        `</blockquote>`
+    );
+
+    await sendPublicLog(
+      env.DB,
+      env,
+      `💸 <b>𝐖𝐢𝐭𝐡𝐝𝐫𝐚𝐰𝐚𝐥 𝐑𝐞𝐪𝐮𝐞𝐬𝐭 (#${wd.withdrawalId})</b>\n` +
+        `<blockquote>` +
+        `🆔 <b>UID:</b> <code>${user.user_id}</code>\n` +
+        `💵 <b>Amount:</b> ₹${amt.toFixed(2)}\n` +
+        `📲 <b>UPI:</b> <code>${escapeHtml(maskUpi(user.upi_id))}</code>\n` +
+        `📌 <b>Status:</b> Queued (Pending)` +
+        `</blockquote>`
+    );
+    return true;
+  }
+
+  switch (text) {
+    case 'Balance': {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, formatBalanceCard(user, settings));
+      return true;
+    }
+
+    case 'Gift code': {
+      await setPendingAction(env.DB, user.user_id, 'awaiting_gift_code');
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `🎁 <b>𝐆𝐢𝐟𝐭 𝐂𝐨𝐝𝐞 𝐕𝐚𝐮𝐥𝐭</b>\n\n` +
+          `<i>Koi secret drop mila hai?</i>\n` +
+          `Apna code reply mein bhejo (example: <code>LOOT50</code>) ya cancel karne ke liye <code>cancel</code> likho:`
+      );
+      return true;
+    }
+
+    case 'Bonus': {
+      if (user.channel_verified !== 1 || user.device_verified !== 1) {
+        const verifyUrl = resolveVerifyUrl(env, origin, user.user_id);
+        const channels = await getActiveForceChannels(env.DB, env);
+        await sendMessage(
+          env.BOT_TOKEN,
+          msg.chat.id,
+          `🔒 <b>𝐃𝐚𝐢𝐥𝐲 𝐁𝐨𝐧𝐮𝐬 𝐋𝐨𝐜𝐤𝐞𝐝!</b>\n\n<i>Pehle Channel + Device Shield Mini App complete karo, phir rozana free bonus claim karo:</i>`,
+          {
+            reply_markup: buildVerifyGateInlineKeyboard(
+              channels,
+              verifyUrl,
+              user.channel_verified === 1,
+              user.device_verified === 1
+            ),
+          }
+        );
+        return true;
+      }
+
+      const now = Math.floor(Date.now() / 1000);
+      const cooldown = 86400;
+      if (user.last_bonus_at && now - user.last_bonus_at < cooldown) {
+        const remHrs = Math.ceil((cooldown - (now - user.last_bonus_at)) / 3600);
+        await sendMessage(
+          env.BOT_TOKEN,
+          msg.chat.id,
+          `⏳ <b>𝐃𝐚𝐢𝐥𝐲 𝐁𝐨𝐧𝐮𝐬 𝐂𝐨𝐨𝐥𝐝𝐨𝐰𝐧</b>\n\n` +
+            `<blockquote>🕒 <b>Next Claim In:</b> ~${remHrs} hour${remHrs === 1 ? '' : 's'}</blockquote>\n` +
+            `<i>Tab tak Refer link share karke ₹${settings.refer_bonus}/friend kamate raho!</i>`
+        );
+        return true;
+      }
+
+      await env.DB.prepare(
+        `UPDATE users
+         SET balance = balance + ?, total_earned = total_earned + ?, last_bonus_at = ?, updated_at = unixepoch()
+         WHERE user_id = ?`
+      )
+        .bind(settings.daily_bonus, settings.daily_bonus, now, user.user_id)
+        .run();
+
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `⚡ <b>𝐃𝐚𝐢𝐥𝐲 𝐁𝐨𝐧𝐮𝐬 𝐂𝐥𝐚𝐢𝐦𝐞𝐝!</b>\n\n` +
+          `<i>Loyalty rewards never miss!</i>\n\n` +
+          `<blockquote>` +
+          `💰 <b>Credited:</b> <b>+₹${settings.daily_bonus.toFixed(2)}</b>\n` +
+          `🔥 <b>New Balance:</b> <b>₹${(user.balance + settings.daily_bonus).toFixed(2)}</b>` +
+          `</blockquote>`
+      );
+      return true;
+    }
+
+    case 'Wallet': {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `🏦 <b>𝐋𝐨𝐨𝐭 𝐅𝐚𝐜𝐭𝐨𝐫𝐲 • 𝐖𝐚𝐥𝐥𝐞𝐭 &amp; 𝐏𝐚𝐲𝐨𝐮𝐭𝐬</b>\n\n` +
+          `<i>Direct UPI settlement with live anti-fraud guard:</i>\n\n` +
+          `<blockquote>` +
+          `🆔 <b>UID:</b> <code>${user.user_id}</code>\n` +
+          `💵 <b>Available Balance:</b> <b>₹${user.balance.toFixed(2)}</b>\n` +
+          `📲 <b>Linked UPI ID:</b> ${user.upi_id ? `<code>${escapeHtml(user.upi_id)}</code>` : '<i>Not linked yet</i>'}\n` +
+          `🎯 <b>Min Withdraw:</b> ₹${settings.min_withdraw}` +
+          `</blockquote>`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: '📲 Set / Change UPI ID',
+                  callback_data: 'user:set_upi',
+                  style: 'primary',
+                },
+                {
+                  text: '💸 Request Withdraw',
+                  callback_data: 'user:withdraw_ask',
+                  style: 'success',
+                },
+              ],
+            ],
+          },
+        }
+      );
+      return true;
+    }
+
+    case 'Bot stats': {
+      const stats = await env.DB.prepare(
+        `SELECT
+           COUNT(*) AS total_users,
+           SUM(CASE WHEN device_verified = 1 THEN 1 ELSE 0 END) AS verified_users,
+           COALESCE(SUM(total_withdrawn), 0) AS total_paid
+         FROM users`
+      ).first<{ total_users: number; verified_users: number; total_paid: number }>();
+
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `📊 <b>𝐋𝐨𝐨𝐭 𝐅𝐚𝐜𝐭𝐨𝐫𝐲 • 𝐋𝐢𝐯𝐞 𝐄𝐜𝐨𝐧𝐨𝐦𝐲 𝐏𝐮𝐥𝐬𝐞</b>\n\n` +
+          `<blockquote>` +
+          `👥 <b>Total Community:</b> <b>${Number(stats?.total_users ?? 0)}</b> users\n` +
+          `🛡️ <b>Verified Devices:</b> <b>${Number(stats?.verified_users ?? 0)}</b>\n` +
+          `💸 <b>Total Paid Out:</b> <b>₹${Number(stats?.total_paid ?? 0).toFixed(2)}</b>\n` +
+          `⚡ <b>Signup / Refer Rate:</b> ₹${settings.signup_bonus} / ₹${settings.refer_bonus}` +
+          `</blockquote>\n\n` +
+          `<i>Har verified payout transparent logs channel mein broadcast hota hai!</i>`
+      );
+      return true;
+    }
+
+    case 'Refer': {
+      const botUsername = await getBotUsername(env.BOT_TOKEN);
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        formatReferCard(user, botUsername, settings)
+      );
+      return true;
+    }
+
+    case 'Verify': {
+      const sync = await syncChannelVerification(env, user);
+      const refreshed = (await getUser(env.DB, user.user_id)) || user;
+      const rewards = await tryCreditVerificationRewards(env.DB, env, user.user_id);
+      const finalUser = (await getUser(env.DB, user.user_id)) || refreshed;
+      const verifyUrl = resolveVerifyUrl(env, origin, finalUser.user_id);
+
+      let textOut =
+        `🛡️ <b>𝐃𝐞𝐯𝐢𝐜𝐞 &amp; 𝐂𝐡𝐚𝐧𝐧𝐞𝐥 𝐒𝐡𝐢𝐞𝐥𝐝</b>\n\n` +
+        `<blockquote>` +
+        `🆔 <b>UID:</b> <code>${finalUser.user_id}</code>\n` +
+        `📢 <b>Channel Join:</b> ${finalUser.channel_verified ? '✅ Cleared' : '⏳ Not Joined'}\n` +
+        `🔐 <b>Device Shield:</b> ${finalUser.device_verified ? '✅ Verified' : '🛡️ Mini App Pending'}\n` +
+        `🔑 <b>Device Hash:</b> ${finalUser.device_hash ? `<code>${finalUser.device_hash}</code>` : '<i>Not linked yet</i>'}` +
+        `</blockquote>`;
+
+      if (rewards.signupCreditedNow) {
+        textOut += `\n\n🎉 <b>𝐁𝐎𝐎𝐌! ₹${rewards.signupAmount} Signup Bonus credited!</b>`;
+      } else if (finalUser.channel_verified !== 1 || finalUser.device_verified !== 1) {
+        textOut += `\n\n<i>Note: Device verification sirf Telegram Mini App button ke andar hi open hoga.</i>`;
+      }
+
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, textOut, {
+        reply_markup: buildVerifyGateInlineKeyboard(
+          sync.channels,
+          verifyUrl,
+          finalUser.channel_verified === 1,
+          finalUser.device_verified === 1
+        ),
+      });
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
+
+export async function handleUserCallback(
+  env: Env,
+  cb: TelegramCallbackQuery,
+  origin: string
+): Promise<boolean> {
+  const data = cb.data || '';
+  if (!data.startsWith('user:')) return false;
+
+  const userId = cb.from.id;
+  const chatId = cb.message?.chat.id || userId;
+  const msgId = cb.message?.message_id;
+
+  const user = await getUser(env.DB, userId);
+  if (!user) {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Please send /start first.', true);
+    return true;
+  }
+
+  if (data === 'user:check_channels' || data === 'user:refresh_status') {
+    const sync = await syncChannelVerification(env, user);
+    const rewards = await tryCreditVerificationRewards(env.DB, env, userId);
+    const updated = (await getUser(env.DB, userId)) || user;
+    const settings = await getSettings(env.DB, env);
+    const verifyUrl = resolveVerifyUrl(env, origin, userId);
+
+    if (rewards.referCreditedNow && rewards.referrerId) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        rewards.referrerId,
+        `💸 <b>𝐑𝐞𝐟𝐞𝐫𝐫𝐚𝐥 𝐏𝐚𝐲𝐨𝐮𝐭 • +₹${rewards.referAmount}</b>\nUID <code>${userId}</code> verified! <b>+₹${rewards.referAmount}</b> added.`
+      );
+      await sendPublicLog(
+        env.DB,
+        env,
+        `🤝 <b>𝐕𝐞𝐫𝐢𝐟𝐢𝐞𝐝 𝐑𝐞𝐟𝐞𝐫𝐫𝐚𝐥 𝐏𝐚𝐲𝐨𝐮𝐭</b>\n<blockquote>👤 <b>Referrer:</b> <code>${rewards.referrerId}</code>\n🆕 <b>User:</b> <code>${userId}</code>\n💸 <b>Credited:</b> ₹${rewards.referAmount}</blockquote>`
+      );
+    }
+
+    const alertText = !sync.allJoined
+      ? `Abhi ${sync.missingCount} channel join karna baaki hai!`
+      : rewards.signupCreditedNow
+        ? `🎉 Verified! ₹${rewards.signupAmount} Signup Bonus credited!`
+        : updated.device_verified === 1
+          ? '✅ Both Channel & Device Shield verified!'
+          : '✅ Channels joined! Ab Device Shield Mini App launch karein.';
+
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, alertText, !sync.allJoined);
+
+    if (msgId) {
+      await editMessageText(
+        env.BOT_TOKEN,
+        chatId,
+        msgId,
+        `🛡️ <b>𝐕𝐞𝐫𝐢𝐟𝐢𝐜𝐚𝐭𝐢𝐨𝐧 𝐆𝐚𝐭𝐞</b>\n\n` +
+          `<blockquote>` +
+          `1️⃣ <b>Channel Join:</b> ${updated.channel_verified ? '✅ Cleared' : '⏳ Pending'}\n` +
+          `2️⃣ <b>Device Shield:</b> ${updated.device_verified ? '✅ Cleared' : '🛡️ Mini App Pending'}` +
+          `</blockquote>\n\n` +
+          (rewards.signupCreditedNow
+            ? `🎉 <b>₹${rewards.signupAmount} Signup Bonus</b> credited to your wallet!`
+            : `<i>Min Withdraw: ₹${settings.min_withdraw}</i>`),
+        {
+          reply_markup: buildVerifyGateInlineKeyboard(
+            sync.channels,
+            verifyUrl,
+            updated.channel_verified === 1,
+            updated.device_verified === 1
+          ),
+        }
+      );
+    }
+    return true;
+  }
+
+  if (data === 'user:set_upi') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'awaiting_upi');
+    await sendMessage(
+      env.BOT_TOKEN,
+      chatId,
+      `📲 <b>𝐋𝐢𝐧𝐤 𝐘𝐨𝐮𝐫 𝐔𝐏𝐈 𝐈𝐃</b>\n\nApna valid UPI ID reply mein bhejo (example: <code>name@okaxis</code>):`
+    );
+    return true;
+  }
+
+  if (data === 'user:withdraw_ask') {
+    const settings = await getSettings(env.DB, env);
+    if (!user.upi_id) {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Pehle UPI ID set karo!', true);
+      return true;
+    }
+    if (user.balance < settings.min_withdraw) {
+      await answerCallbackQuery(
+        env.BOT_TOKEN,
+        cb.id,
+        `Minimum withdrawal ₹${settings.min_withdraw} hai.`,
+        true
+      );
+      return true;
+    }
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'awaiting_withdraw_amount');
+    await sendMessage(
+      env.BOT_TOKEN,
+      chatId,
+      `💸 <b>𝐄𝐧𝐭𝐞𝐫 𝐖𝐢𝐭𝐡𝐝𝐫𝐚𝐰𝐚𝐥 𝐀𝐦𝐨𝐮𝐧𝐭</b>\n\n` +
+        `<blockquote>💵 <b>Available:</b> ₹${user.balance.toFixed(2)}\n🎯 <b>Minimum:</b> ₹${settings.min_withdraw}</blockquote>\n` +
+        `Kitna ₹ withdraw karna hai? Amount reply karo:`
+    );
+    return true;
+  }
+
+  return false;
+}

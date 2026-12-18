@@ -1,0 +1,1116 @@
+import {
+  approveWithdrawal,
+  getActiveBroadcastJob,
+  getLatestBroadcastJob,
+  getOwnerId,
+  getSettings,
+  getUser,
+  isAdmin,
+  rejectWithdrawalAndRefund,
+  setPendingAction,
+  updateSetting,
+} from '../db';
+import {
+  answerCallbackQuery,
+  editMessageText,
+  escapeHtml,
+  maskUpi,
+  sendMessage,
+  sendPublicLog,
+} from '../telegram';
+import {
+  DeviceRow,
+  Env,
+  ForceChannelRow,
+  GiftCodeRow,
+  StyledInlineKeyboardButton,
+  TelegramCallbackQuery,
+  TelegramMessage,
+  UserRow,
+  WithdrawalRow,
+} from '../types';
+import { buildAdminMainInlineKeyboard, buildUserReplyKeyboard } from '../ui';
+import { createBroadcastJob, processBroadcastTick } from './broadcast';
+
+function adminMainText(): string {
+  return (
+    `🛡️ <b>𝐋𝐨𝐨𝐭 𝐅𝐚𝐜𝐭𝐨𝐫𝐲 • 𝐀𝐝𝐦𝐢𝐧 𝐂𝐨𝐦𝐦𝐚𝐧𝐝 𝐂𝐞𝐧𝐭𝐞𝐫</b>\n\n` +
+    `<i>Full D1 control deck — payouts, user ledger, resumable 100% broadcast engine, anti-abuse device clusters &amp; live logs.</i>\n\n` +
+    `<blockquote>⚡ Select a module below to execute live changes.</blockquote>`
+  );
+}
+
+export async function openAdminPanel(
+  env: Env,
+  chatId: number,
+  userId: number
+): Promise<void> {
+  if (!(await isAdmin(env.DB, env, userId))) {
+    await sendMessage(env.BOT_TOKEN, chatId, '⛔ Access Denied. Admins only.');
+    return;
+  }
+  await sendMessage(env.BOT_TOKEN, chatId, adminMainText(), {
+    reply_markup: buildAdminMainInlineKeyboard(),
+  });
+}
+
+async function renderScreen(
+  env: Env,
+  chatId: number,
+  messageId: number | undefined,
+  text: string,
+  inline_keyboard: StyledInlineKeyboardButton[][]
+): Promise<void> {
+  if (messageId) {
+    await editMessageText(env.BOT_TOKEN, chatId, messageId, text, {
+      reply_markup: { inline_keyboard },
+    });
+  } else {
+    await sendMessage(env.BOT_TOKEN, chatId, text, {
+      reply_markup: { inline_keyboard },
+    });
+  }
+}
+
+export async function handleAdminTextInput(
+  env: Env,
+  ctx: ExecutionContext,
+  msg: TelegramMessage,
+  origin: string
+): Promise<boolean> {
+  const from = msg.from;
+  const text = (msg.text || '').trim();
+  if (!from || !text) return false;
+
+  const adminUser = await getUser(env.DB, from.id);
+  const action = adminUser?.pending_action;
+  if (!action || !action.startsWith('adm:')) return false;
+
+  if (!(await isAdmin(env.DB, env, from.id))) {
+    await setPendingAction(env.DB, from.id, null);
+    return false;
+  }
+
+  await setPendingAction(env.DB, from.id, null);
+
+  if (text.toLowerCase() === 'cancel') {
+    await sendMessage(env.BOT_TOKEN, msg.chat.id, '❌ Admin input cancelled.', {
+      reply_markup: buildAdminMainInlineKeyboard(),
+    });
+    return true;
+  }
+
+  // 2. Search User by ID
+  if (action === 'adm:search_user') {
+    const uid = Number(text);
+    const target = Number.isFinite(uid) ? await getUser(env.DB, uid) : null;
+    if (!target) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, `❌ User <code>${escapeHtml(text)}</code> not found.`);
+      return true;
+    }
+    await sendUserDetailCard(env, msg.chat.id, undefined, target);
+    return true;
+  }
+
+  // 2b. Adjust Balance (+/-)
+  if (action.startsWith('adm:adj_bal:')) {
+    const targetUid = Number(action.split(':')[2]);
+    const delta = Number(text);
+    if (!Number.isFinite(delta) || delta === 0) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Invalid amount. Example: +50 or -10');
+      return true;
+    }
+    await env.DB.prepare(
+      'UPDATE users SET balance = MAX(0, balance + ?), updated_at = unixepoch() WHERE user_id = ?'
+    )
+      .bind(delta, targetUid)
+      .run();
+    const updated = await getUser(env.DB, targetUid);
+    if (updated) {
+      await sendUserDetailCard(env, msg.chat.id, undefined, updated);
+    }
+    return true;
+  }
+
+  // 3. Add Admin
+  if (action === 'adm:add_admin') {
+    const newId = Number(text);
+    if (!Number.isFinite(newId) || newId <= 0) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Valid numeric Telegram User ID bhejein.');
+      return true;
+    }
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO admins (user_id, added_by, role, created_at)
+       VALUES (?, ?, 'admin', unixepoch())`
+    )
+      .bind(newId, from.id)
+      .run();
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ User <code>${newId}</code> added to Admins.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  // 3b. Remove Admin
+  if (action === 'adm:rem_admin') {
+    const remId = Number(text);
+    if (remId === getOwnerId(env)) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⛔ Primary Owner cannot be removed.');
+      return true;
+    }
+    await env.DB.prepare('DELETE FROM admins WHERE user_id = ?').bind(remId).run();
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🗑️ Admin <code>${remId}</code> removed.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  // 4. Broadcast Start Draft -> Launches resumable D1 job immediately
+  if (action === 'adm:broadcast_draft') {
+    const job = await createBroadcastJob(env.DB, from.id, text);
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🚀 <b>𝐁𝐫𝐨𝐚𝐝𝐜𝐚𝐬𝐭 𝐋𝐚𝐮𝐧𝐜𝐡𝐞𝐝 (#${job.id})</b>\n\n` +
+        `<blockquote>` +
+        `👥 <b>Total Queued:</b> ${job.total_users}\n` +
+        `📍 <b>Cursor:</b> <code>last_user_id = 0</code>\n` +
+        `⚡ <b>Engine:</b> Chunked 25/tick + 429 Backoff + Self-Chaining` +
+        `</blockquote>`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '📊 Delivery Report', callback_data: 'adm:bc_report', style: 'primary' },
+              { text: '⏸️ Pause', callback_data: 'adm:bc_pause', style: 'danger' },
+            ],
+            [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
+          ],
+        },
+      }
+    );
+
+    ctx.waitUntil(processBroadcastTick(env, ctx, origin, job.id));
+    return true;
+  }
+
+  // 6. Add Force-Join Channel (format: "@channel | https://t.me/channel" or "@channel")
+  if (action === 'adm:add_channel') {
+    const parts = text.split('|').map((s) => s.trim());
+    const channelId = parts[0];
+    const inviteLink =
+      parts[1] ||
+      (channelId.startsWith('@') ? `https://t.me/${channelId.slice(1)}` : '');
+    if (!channelId) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Invalid channel ID.');
+      return true;
+    }
+    await env.DB.prepare(
+      `INSERT INTO force_channels (channel_id, title, invite_link, is_active, created_at)
+       VALUES (?, ?, ?, 1, unixepoch())
+       ON CONFLICT(channel_id) DO UPDATE SET invite_link = excluded.invite_link, is_active = 1`
+    )
+      .bind(channelId, channelId, inviteLink || null)
+      .run();
+
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ Force-Join Channel added: <code>${escapeHtml(channelId)}</code>`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  // 6b. Remove Force-Join Channel
+  if (action === 'adm:rem_channel') {
+    await env.DB.prepare('DELETE FROM force_channels WHERE channel_id = ?')
+      .bind(text)
+      .run();
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🗑️ Removed channel: <code>${escapeHtml(text)}</code>`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  // 7. Set Logs Channel ID
+  if (action === 'adm:set_logs_channel') {
+    await updateSetting(env.DB, 'logs_channel_id', text);
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ Logs Group ID updated to <code>${escapeHtml(text)}</code>`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  // 8. Set Rates (signup_bonus, refer_bonus, min_withdraw)
+  if (
+    action === 'adm:rate_signup' ||
+    action === 'adm:rate_refer' ||
+    action === 'adm:rate_min_wd'
+  ) {
+    const val = Number(text);
+    if (!Number.isFinite(val) || val < 0) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Enter a valid non-negative number.');
+      return true;
+    }
+    const key =
+      action === 'adm:rate_signup'
+        ? 'signup_bonus'
+        : action === 'adm:rate_refer'
+          ? 'refer_bonus'
+          : 'min_withdraw';
+    await updateSetting(env.DB, key, val);
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ Updated <b>${key}</b> to <b>₹${val}</b>.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  // 9. Flag / Reset Device by hash prefix or UID
+  if (action === 'adm:reset_device') {
+    const uid = Number(text);
+    if (Number.isFinite(uid) && uid > 0) {
+      await env.DB.prepare(
+        'UPDATE users SET device_verified = 0, device_hash = NULL, updated_at = unixepoch() WHERE user_id = ?'
+      )
+        .bind(uid)
+        .run();
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `🔄 Device link reset for UID <code>${uid}</code>.`,
+        { reply_markup: buildAdminMainInlineKeyboard() }
+      );
+      return true;
+    }
+    await env.DB.prepare(
+      'UPDATE users SET device_verified = 0, device_hash = NULL WHERE device_hash LIKE ?'
+    )
+      .bind(`${text}%`)
+      .run();
+    await env.DB.prepare('DELETE FROM devices WHERE device_hash LIKE ?')
+      .bind(`${text}%`)
+      .run();
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🔄 Device cluster cleared for hash <code>${escapeHtml(text)}</code>.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  // 10. Create Gift Code (format: CODE AMOUNT MAX_USES)
+  if (action === 'adm:create_gift') {
+    const parts = text.split(/\s+/);
+    const code = (parts[0] || '').toUpperCase();
+    const amount = Number(parts[1]);
+    const maxUses = Math.max(1, Number(parts[2] || 1));
+    if (!code || !Number.isFinite(amount) || amount <= 0) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        '⚠️ Format: <code>LOOT50 10 25</code> (CODE AMOUNT MAX_USES)'
+      );
+      return true;
+    }
+    await env.DB.prepare(
+      `INSERT INTO gift_codes (code, amount, max_uses, used_count, is_active, created_by, created_at)
+       VALUES (?, ?, ?, 0, 1, ?, unixepoch())
+       ON CONFLICT(code) DO UPDATE SET amount = excluded.amount, max_uses = excluded.max_uses, is_active = 1`
+    )
+      .bind(code, amount, maxUses, from.id)
+      .run();
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🎁 Gift Code <code>${escapeHtml(code)}</code> created (₹${amount} × ${maxUses} uses).`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  // 10b. Disable Gift Code
+  if (action === 'adm:disable_gift') {
+    await env.DB.prepare('UPDATE gift_codes SET is_active = 0 WHERE code = ?')
+      .bind(text.toUpperCase())
+      .run();
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🚫 Disabled Gift Code <code>${escapeHtml(text.toUpperCase())}</code>.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  return false;
+}
+
+async function sendUserDetailCard(
+  env: Env,
+  chatId: number,
+  msgId: number | undefined,
+  u: UserRow
+) {
+  const txt =
+    `👤 <b>𝐔𝐬𝐞𝐫 𝐑𝐞𝐜𝐨𝐫𝐝</b>\n\n` +
+    `<blockquote>` +
+    `🆔 <b>UID:</b> <code>${u.user_id}</code>\n` +
+    `🏷️ <b>Username:</b> ${u.username ? `@${escapeHtml(u.username)}` : '<i>None</i>'}\n` +
+    `💰 <b>Balance:</b> <b>₹${u.balance.toFixed(2)}</b>\n` +
+    `📈 <b>Total Earned:</b> ₹${u.total_earned.toFixed(2)}\n` +
+    `🏦 <b>Withdrawn:</b> ₹${u.total_withdrawn.toFixed(2)}\n` +
+    `👥 <b>Referrals:</b> ${u.referral_count}\n` +
+    `📢 <b>Channel:</b> ${u.channel_verified ? '✅' : '❌'} | 🛡️ <b>Device:</b> ${u.device_verified ? '✅' : '❌'}\n` +
+    `📲 <b>UPI:</b> ${u.upi_id ? `<code>${escapeHtml(u.upi_id)}</code>` : '<i>None</i>'}\n` +
+    `🔑 <b>Device Hash:</b> ${u.device_hash ? `<code>${u.device_hash.slice(0, 14)}...</code>` : '<i>None</i>'}\n` +
+    `🚫 <b>Banned:</b> ${u.is_banned ? 'YES' : 'NO'}` +
+    `</blockquote>`;
+
+  await renderScreen(env, chatId, msgId, txt, [
+    [
+      { text: '💰 Adjust Balance (+/-)', callback_data: `adm:u_bal:${u.user_id}`, style: 'primary' },
+      {
+        text: u.is_banned ? '✅ Unban User' : '🚫 Ban User',
+        callback_data: `adm:u_ban:${u.user_id}`,
+        style: u.is_banned ? 'success' : 'danger',
+      },
+    ],
+    [{ text: '⬅️ Back to User List', callback_data: 'adm:users:0', style: 'primary' }],
+  ]);
+}
+
+export async function handleAdminCallback(
+  env: Env,
+  ctx: ExecutionContext,
+  cb: TelegramCallbackQuery,
+  origin: string
+): Promise<boolean> {
+  const data = cb.data || '';
+  if (!data.startsWith('adm:')) return false;
+
+  const userId = cb.from.id;
+  if (!(await isAdmin(env.DB, env, userId))) {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, '⛔ Admins only.', true);
+    return true;
+  }
+
+  const chatId = cb.message?.chat.id || userId;
+  const msgId = cb.message?.message_id;
+
+  // Main Menu
+  if (data === 'adm:main') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await renderScreen(env, chatId, msgId, adminMainText(), buildAdminMainInlineKeyboard().inline_keyboard);
+    return true;
+  }
+
+  // 11. Back to User Menu
+  if (data === 'adm:exit_to_user') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Restored User Menu');
+    await sendMessage(
+      env.BOT_TOKEN,
+      chatId,
+      '✅ <b>User Keyboard Restored</b> — Neeche se apna menu use karo.',
+      { reply_markup: buildUserReplyKeyboard(userId, getOwnerId(env)) }
+    );
+    return true;
+  }
+
+  // 1. Pending Payouts
+  if (data.startsWith('adm:payouts:')) {
+    const offset = Math.max(0, Number(data.split(':')[2] || 0));
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+
+    const rows = await env.DB.prepare(
+      `SELECT * FROM withdrawals WHERE status = 'pending' ORDER BY id ASC LIMIT 1 OFFSET ?`
+    )
+      .bind(offset)
+      .all<WithdrawalRow>();
+    const totalRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM withdrawals WHERE status = 'pending'`
+    ).first<{ cnt: number }>();
+    const total = Number(totalRow?.cnt ?? 0);
+    const wd = rows.results?.[0];
+
+    if (!wd) {
+      await renderScreen(
+        env,
+        chatId,
+        msgId,
+        `💸 <b>𝐏𝐞𝐧𝐝𝐢𝐧𝐠 𝐏𝐚𝐲𝐨𝐮𝐭𝐬 (0)</b>\n\n<i>Queue bilkul clean hai — koi pending withdrawal nahi hai.</i>`,
+        [[{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }]]
+      );
+      return true;
+    }
+
+    const txt =
+      `💸 <b>𝐏𝐞𝐧𝐝𝐢𝐧𝐠 𝐏𝐚𝐲𝐨𝐮𝐭 #${wd.id}</b> (${offset + 1}/${total})\n\n` +
+      `<blockquote>` +
+      `🆔 <b>UID:</b> <code>${wd.user_id}</code>\n` +
+      `💵 <b>Amount:</b> <b>₹${wd.amount.toFixed(2)}</b>\n` +
+      `📲 <b>UPI ID:</b> <code>${escapeHtml(wd.upi_id)}</code>` +
+      `</blockquote>`;
+
+    const navRow: StyledInlineKeyboardButton[] = [];
+    if (offset > 0) {
+      navRow.push({ text: '◀️ Prev', callback_data: `adm:payouts:${offset - 1}`, style: 'primary' });
+    }
+    if (offset + 1 < total) {
+      navRow.push({ text: 'Next ▶️', callback_data: `adm:payouts:${offset + 1}`, style: 'primary' });
+    }
+
+    const kb: StyledInlineKeyboardButton[][] = [
+      [
+        { text: '✅ Approve & Pay', callback_data: `adm:wd_ok:${wd.id}`, style: 'success' },
+        { text: '❌ Reject & Refund', callback_data: `adm:wd_rej:${wd.id}`, style: 'danger' },
+      ],
+    ];
+    if (navRow.length > 0) kb.push(navRow);
+    kb.push([{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }]);
+
+    await renderScreen(env, chatId, msgId, txt, kb);
+    return true;
+  }
+
+  if (data.startsWith('adm:wd_ok:')) {
+    const wdId = Number(data.split(':')[2]);
+    const res = await approveWithdrawal(env.DB, wdId, userId);
+    if (!res.ok || !res.row) {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Already processed.', true);
+      return true;
+    }
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, `Payout #${wdId} Approved!`);
+    await sendMessage(
+      env.BOT_TOKEN,
+      res.row.user_id,
+      `✅ <b>𝐏𝐚𝐲𝐨𝐮𝐭 𝐒𝐞𝐭𝐭𝐥𝐞𝐝 (#${wdId})!</b>\n\n` +
+        `<i>Boom! Aapka UPI payout process ho chuka hai!</i>\n\n` +
+        `<blockquote>💵 <b>Amount Sent:</b> <b>₹${res.row.amount.toFixed(2)}</b>\n📲 <b>UPI ID:</b> <code>${escapeHtml(res.row.upi_id)}</code></blockquote>`
+    );
+    await sendPublicLog(
+      env.DB,
+      env,
+      `✅ <b>𝐖𝐢𝐭𝐡𝐝𝐫𝐚𝐰𝐚𝐥 𝐀𝐩𝐩𝐫𝐨𝐯𝐞𝐝 (#${wdId})</b>\n` +
+        `<blockquote>🆔 <b>UID:</b> <code>${res.row.user_id}</code>\n💵 <b>Amount:</b> ₹${res.row.amount.toFixed(2)}\n📲 <b>UPI:</b> <code>${escapeHtml(maskUpi(res.row.upi_id))}</code>\n📌 <b>Status:</b> Paid</blockquote>`
+    );
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `✅ <b>Payout #${wdId} Settled</b>\n\n<blockquote>💵 ₹${res.row.amount.toFixed(2)} marked <b>PAID</b> for UID <code>${res.row.user_id}</code>.</blockquote>`,
+      [
+        [
+          { text: '📋 View Queue', callback_data: 'adm:payouts:0', style: 'primary' },
+          { text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' },
+        ],
+      ]
+    );
+    return true;
+  }
+
+  if (data.startsWith('adm:wd_rej:')) {
+    const wdId = Number(data.split(':')[2]);
+    const res = await rejectWithdrawalAndRefund(env.DB, wdId, userId);
+    if (!res.ok || !res.row) {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Already processed.', true);
+      return true;
+    }
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, `Payout #${wdId} Rejected & Refunded`);
+    await sendMessage(
+      env.BOT_TOKEN,
+      res.row.user_id,
+      `↩️ <b>𝐏𝐚𝐲𝐨𝐮𝐭 𝐑𝐞𝐣𝐞𝐜𝐭𝐞𝐝 &amp; 𝐑𝐞𝐟𝐮𝐧𝐝𝐞𝐝 (#${wdId})</b>\n\n` +
+        `<blockquote>💰 <b>Refunded to Wallet:</b> <b>₹${res.row.amount.toFixed(2)}</b>\n📲 <b>UPI ID:</b> <code>${escapeHtml(res.row.upi_id)}</code></blockquote>\n` +
+        `<i>Check your UPI details and submit a fresh request anytime.</i>`
+    );
+    await sendPublicLog(
+      env.DB,
+      env,
+      `↩️ <b>𝐖𝐢𝐭𝐡𝐝𝐫𝐚𝐰𝐚𝐥 𝐑𝐞𝐣𝐞𝐜𝐭𝐞𝐝 &amp; 𝐑𝐞𝐟𝐮𝐧𝐝𝐞𝐝 (#${wdId})</b>\n` +
+        `<blockquote>🆔 <b>UID:</b> <code>${res.row.user_id}</code>\n💵 <b>Amount:</b> ₹${res.row.amount.toFixed(2)}\n📲 <b>UPI:</b> <code>${escapeHtml(maskUpi(res.row.upi_id))}</code>\n📌 <b>Status:</b> Refunded</blockquote>`
+    );
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `↩️ <b>Payout #${wdId} Rejected &amp; Refunded</b>\n\n<blockquote>💰 ₹${res.row.amount.toFixed(2)} restored to UID <code>${res.row.user_id}</code>.</blockquote>`,
+      [
+        [
+          { text: '📋 View Queue', callback_data: 'adm:payouts:0', style: 'primary' },
+          { text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' },
+        ],
+      ]
+    );
+    return true;
+  }
+
+  // 2. User List (Full User Data)
+  if (data.startsWith('adm:users:')) {
+    const page = Math.max(0, Number(data.split(':')[2] || 0));
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    const limit = 5;
+    const rows = await env.DB.prepare(
+      'SELECT * FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?'
+    )
+      .bind(limit, page * limit)
+      .all<UserRow>();
+    const users = rows.results || [];
+
+    const lines = users.map(
+      (u) =>
+        `• <code>${u.user_id}</code> | ₹${u.balance.toFixed(1)} | Ref:${u.referral_count} | ${u.device_verified ? '🛡️' : '⏳'}${u.is_banned ? '🚫' : ''}`
+    );
+
+    const kb: StyledInlineKeyboardButton[][] = users.map((u) => [
+      {
+        text: `Inspect ${u.user_id} (₹${u.balance.toFixed(1)})`,
+        callback_data: `adm:u_view:${u.user_id}`,
+        style: 'primary',
+      },
+    ]);
+    kb.push([
+      { text: '🔍 Search by ID', callback_data: 'adm:u_search', style: 'success' },
+      ...(page > 0 ? [{ text: '◀️ Prev', callback_data: `adm:users:${page - 1}`, style: 'primary' as const }] : []),
+      ...(users.length === limit ? [{ text: 'Next ▶️', callback_data: `adm:users:${page + 1}`, style: 'primary' as const }] : []),
+    ]);
+    kb.push([{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }]);
+
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `👥 <b>𝐔𝐬𝐞𝐫 𝐋𝐢𝐬𝐭 (Page ${page + 1})</b>\n\n` + (lines.join('\n') || '<i>No users found.</i>'),
+      kb
+    );
+    return true;
+  }
+
+  if (data.startsWith('adm:u_view:')) {
+    const uid = Number(data.split(':')[2]);
+    const u = await getUser(env.DB, uid);
+    if (!u) {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'User not found', true);
+      return true;
+    }
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await sendUserDetailCard(env, chatId, msgId, u);
+    return true;
+  }
+
+  if (data === 'adm:u_search') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'adm:search_user');
+    await sendMessage(env.BOT_TOKEN, chatId, '🔍 Reply with the User ID (`UID`) to inspect:');
+    return true;
+  }
+
+  if (data.startsWith('adm:u_bal:')) {
+    const targetUid = Number(data.split(':')[2]);
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, `adm:adj_bal:${targetUid}`);
+    await sendMessage(
+      env.BOT_TOKEN,
+      chatId,
+      `💰 Reply with adjustment amount for <code>${targetUid}</code> (e.g. <code>+25</code> or <code>-10</code>):`
+    );
+    return true;
+  }
+
+  if (data.startsWith('adm:u_ban:')) {
+    const targetUid = Number(data.split(':')[2]);
+    const target = await getUser(env.DB, targetUid);
+    if (!target) return true;
+    const nextBan = target.is_banned ? 0 : 1;
+    await env.DB.prepare('UPDATE users SET is_banned = ?, updated_at = unixepoch() WHERE user_id = ?')
+      .bind(nextBan, targetUid)
+      .run();
+    await answerCallbackQuery(
+      env.BOT_TOKEN,
+      cb.id,
+      nextBan ? 'User Banned' : 'User Unbanned'
+    );
+    const updated = await getUser(env.DB, targetUid);
+    if (updated) await sendUserDetailCard(env, chatId, msgId, updated);
+    return true;
+  }
+
+  // 3. Manage Admin
+  if (data === 'adm:admins') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    const list = await env.DB.prepare('SELECT user_id, role FROM admins ORDER BY created_at ASC').all<{
+      user_id: number;
+      role: string;
+    }>();
+    const rowsText = (list.results || [])
+      .map((a) => `• <code>${a.user_id}</code> (${escapeHtml(a.role)})`)
+      .join('\n');
+
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `👮 <b>𝐌𝐚𝐧𝐚𝐠𝐞 𝐀𝐝𝐦𝐢𝐧𝐬</b>\n\n<blockquote>${rowsText || 'Owner only'}</blockquote>`,
+      [
+        [
+          { text: '➕ Add Admin', callback_data: 'adm:add_admin_ask', style: 'success' },
+          { text: '➖ Remove Admin', callback_data: 'adm:rem_admin_ask', style: 'danger' },
+        ],
+        [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
+      ]
+    );
+    return true;
+  }
+
+  if (data === 'adm:add_admin_ask') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'adm:add_admin');
+    await sendMessage(env.BOT_TOKEN, chatId, '➕ Reply with Telegram User ID to grant Admin access:');
+    return true;
+  }
+
+  if (data === 'adm:rem_admin_ask') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'adm:rem_admin');
+    await sendMessage(env.BOT_TOKEN, chatId, '➖ Reply with Admin User ID to revoke:');
+    return true;
+  }
+
+  // 4. Broadcast [VVI — 100% Delivery Engine]
+  if (data === 'adm:broadcast' || data === 'adm:bc_report') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    const job = (await getActiveBroadcastJob(env.DB)) || (await getLatestBroadcastJob(env.DB));
+    const jobCard = job
+      ? `<blockquote>` +
+        `🆔 <b>Job:</b> #${job.id} (${job.status.toUpperCase()})\n` +
+        `📍 <b>Cursor:</b> <code>last_user_id = ${job.last_user_id}</code>\n` +
+        `📨 <b>Delivered:</b> <b>${job.sent_count}</b> / ${job.total_users}\n` +
+        `🚫 <b>Blocked (403):</b> ${job.blocked_count}\n` +
+        `💀 <b>Deactivated (400):</b> ${job.deactivated_count}\n` +
+        `⚠️ <b>Failed:</b> ${job.failed_count}` +
+        `</blockquote>`
+      : '<i>No broadcast jobs recorded yet.</i>';
+
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `📣 <b>𝐁𝐫𝐨𝐚𝐝𝐜𝐚𝐬𝐭 𝐄𝐧𝐠𝐢𝐧𝐞 (𝟏𝟎𝟎% 𝐃𝐞𝐥𝐢𝐯𝐞𝐫𝐲)</b>\n\n${jobCard}`,
+      [
+        [
+          { text: '📝 Start Draft', callback_data: 'adm:bc_start', style: 'success' },
+          { text: '📊 Delivery Report', callback_data: 'adm:bc_report', style: 'primary' },
+        ],
+        [
+          { text: '⏸️ Pause', callback_data: 'adm:bc_pause', style: 'danger' },
+          { text: '▶️ Resume', callback_data: 'adm:bc_resume', style: 'success' },
+          { text: '🛑 Cancel', callback_data: 'adm:bc_cancel', style: 'danger' },
+        ],
+        [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
+      ]
+    );
+    return true;
+  }
+
+  if (data === 'adm:bc_start') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'adm:broadcast_draft');
+    await sendMessage(
+      env.BOT_TOKEN,
+      chatId,
+      `📝 <b>𝐒𝐭𝐚𝐫𝐭 𝐁𝐫𝐨𝐚𝐝𝐜𝐚𝐬𝐭 𝐃𝐫𝐚𝐟𝐭</b>\n\nHTML-formatted message reply mein bhejo (ya <code>cancel</code> likho). Confirm hote hi resumable D1 cursor batching start ho jayegi.`
+    );
+    return true;
+  }
+
+  if (data === 'adm:bc_pause') {
+    await env.DB.prepare(
+      `UPDATE broadcast_jobs SET status = 'paused', updated_at = unixepoch() WHERE status = 'running'`
+    ).run();
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, '⏸️ Broadcast Paused');
+    return true;
+  }
+
+  if (data === 'adm:bc_resume') {
+    const paused = await env.DB.prepare(
+      `SELECT id FROM broadcast_jobs WHERE status = 'paused' ORDER BY id DESC LIMIT 1`
+    ).first<{ id: number }>();
+    if (!paused) {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'No paused broadcast job.', true);
+      return true;
+    }
+    await env.DB.prepare(
+      `UPDATE broadcast_jobs SET status = 'running', next_retry_at = 0, updated_at = unixepoch() WHERE id = ?`
+    )
+      .bind(paused.id)
+      .run();
+    ctx.waitUntil(processBroadcastTick(env, ctx, origin, paused.id));
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, `▶️ Resumed Job #${paused.id}`);
+    return true;
+  }
+
+  if (data === 'adm:bc_cancel') {
+    await env.DB.prepare(
+      `UPDATE broadcast_jobs SET status = 'cancelled', updated_at = unixepoch() WHERE status IN ('running', 'paused')`
+    ).run();
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, '🛑 Broadcast Cancelled');
+    return true;
+  }
+
+  // 5. Bot Detailed Stats
+  if (data === 'adm:stats' || data === 'adm:stats_fin' || data === 'adm:stats_ver') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    const uStats = await env.DB.prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN channel_verified = 1 THEN 1 ELSE 0 END) AS ch_ok,
+         SUM(CASE WHEN device_verified = 1 THEN 1 ELSE 0 END) AS dev_ok,
+         SUM(CASE WHEN is_banned = 1 THEN 1 ELSE 0 END) AS banned,
+         COALESCE(SUM(balance), 0) AS wallet_liability,
+         COALESCE(SUM(total_earned), 0) AS total_earned,
+         COALESCE(SUM(total_withdrawn), 0) AS total_paid
+       FROM users`
+    ).first<Record<string, number>>();
+
+    const wdStats = await env.DB.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'pending' THEN amount ELSE 0 END), 0) AS pending_amt,
+         COUNT(CASE WHEN status = 'pending' THEN 1 END) AS pending_cnt
+       FROM withdrawals`
+    ).first<{ pending_amt: number; pending_cnt: number }>();
+
+    const devStats = await env.DB.prepare(
+      `SELECT
+         COUNT(*) AS total_devices,
+         SUM(CASE WHEN account_count > 1 THEN 1 ELSE 0 END) AS clusters,
+         SUM(CASE WHEN is_banned = 1 THEN 1 ELSE 0 END) AS banned_devices
+       FROM devices`
+    ).first<{ total_devices: number; clusters: number; banned_devices: number }>();
+
+    const txt =
+      data === 'adm:stats_fin'
+        ? `💰 <b>𝐅𝐢𝐧𝐚𝐧𝐜𝐢𝐚𝐥 𝐁𝐫𝐞𝐚𝐤𝐝𝐨𝐰𝐧</b>\n\n<blockquote>` +
+          `🏦 <b>Active Wallet Liability:</b> ₹${Number(uStats?.wallet_liability ?? 0).toFixed(2)}\n` +
+          `📈 <b>Lifetime Credited:</b> ₹${Number(uStats?.total_earned ?? 0).toFixed(2)}\n` +
+          `✅ <b>Total Paid Out:</b> ₹${Number(uStats?.total_paid ?? 0).toFixed(2)}\n` +
+          `⏳ <b>Pending Payouts (${wdStats?.pending_cnt ?? 0}):</b> ₹${Number(wdStats?.pending_amt ?? 0).toFixed(2)}` +
+          `</blockquote>`
+        : data === 'adm:stats_ver'
+          ? `🛡️ <b>𝐕𝐞𝐫𝐢𝐟𝐢𝐜𝐚𝐭𝐢𝐨𝐧 𝐒𝐭𝐚𝐭𝐬</b>\n\n<blockquote>` +
+            `👥 <b>Total Users:</b> ${Number(uStats?.total ?? 0)}\n` +
+            `📢 <b>Channel Verified:</b> ${Number(uStats?.ch_ok ?? 0)}\n` +
+            `🔐 <b>Device Verified:</b> ${Number(uStats?.dev_ok ?? 0)}\n` +
+            `📱 <b>Unique Devices:</b> ${Number(devStats?.total_devices ?? 0)}\n` +
+            `⚠️ <b>Clusters (>1 acc):</b> ${Number(devStats?.clusters ?? 0)}\n` +
+            `🚫 <b>Banned Devices:</b> ${Number(devStats?.banned_devices ?? 0)}` +
+            `</blockquote>`
+          : `📊 <b>𝐁𝐨𝐭 𝐃𝐞𝐭𝐚𝐢𝐥𝐞𝐝 𝐒𝐭𝐚𝐭𝐬</b>\n\n<blockquote>` +
+            `👥 <b>Users:</b> ${Number(uStats?.total ?? 0)} (Banned: ${Number(uStats?.banned ?? 0)})\n` +
+            `🛡️ <b>Fully Verified:</b> ${Number(uStats?.dev_ok ?? 0)}\n` +
+            `💰 <b>Wallet Liability:</b> ₹${Number(uStats?.wallet_liability ?? 0).toFixed(2)}\n` +
+            `⏳ <b>Pending Queue:</b> ${wdStats?.pending_cnt ?? 0} (₹${Number(wdStats?.pending_amt ?? 0).toFixed(2)})` +
+            `</blockquote>`;
+
+    await renderScreen(env, chatId, msgId, txt, [
+      [
+        { text: '🔄 Refresh', callback_data: 'adm:stats', style: 'primary' },
+        { text: '💰 Financial', callback_data: 'adm:stats_fin', style: 'success' },
+        { text: '🛡️ Verification', callback_data: 'adm:stats_ver', style: 'primary' },
+      ],
+      [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
+    ]);
+    return true;
+  }
+
+  // 6. Force Join Set
+  if (data === 'adm:channels' || data === 'adm:ch_toggle_strict') {
+    if (data === 'adm:ch_toggle_strict') {
+      const current = await getSettings(env.DB, env);
+      await updateSetting(env.DB, 'strict_force_join', !current.strict_force_join);
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Toggled Strict Check');
+    } else {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    }
+
+    const settings = await getSettings(env.DB, env);
+    const list = await env.DB.prepare('SELECT * FROM force_channels ORDER BY created_at ASC').all<ForceChannelRow>();
+    const chLines = (list.results || [])
+      .map((c) => `• <code>${escapeHtml(c.channel_id)}</code>`)
+      .join('\n');
+
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `📢 <b>𝐅𝐨𝐫𝐜𝐞 𝐉𝐨𝐢𝐧 𝐒𝐞𝐭</b>\n\n` +
+        `🔒 <b>Strict Withdrawal Check:</b> ${settings.strict_force_join ? 'ON' : 'OFF'}\n\n` +
+        `<blockquote>${chLines || 'No channels configured in D1.'}</blockquote>`,
+      [
+        [
+          { text: '➕ Add Channel', callback_data: 'adm:ch_add', style: 'success' },
+          { text: '➖ Remove Channel', callback_data: 'adm:ch_rem', style: 'danger' },
+        ],
+        [
+          {
+            text: `🔒 Strict Check: ${settings.strict_force_join ? 'ON' : 'OFF'}`,
+            callback_data: 'adm:ch_toggle_strict',
+            style: 'primary',
+          },
+        ],
+        [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
+      ]
+    );
+    return true;
+  }
+
+  if (data === 'adm:ch_add') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'adm:add_channel');
+    await sendMessage(
+      env.BOT_TOKEN,
+      chatId,
+      '📢 Reply with channel (`@username` or `-100123456 | https://t.me/+invite`):'
+    );
+    return true;
+  }
+
+  if (data === 'adm:ch_rem') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'adm:rem_channel');
+    await sendMessage(env.BOT_TOKEN, chatId, '➖ Reply with exact channel ID to remove:');
+    return true;
+  }
+
+  // 7. Logs Manage
+  if (
+    data === 'adm:logs' ||
+    data === 'adm:logs_pause' ||
+    data === 'adm:logs_resume' ||
+    data === 'adm:logs_test'
+  ) {
+    if (data === 'adm:logs_pause') {
+      await updateSetting(env.DB, 'logs_enabled', false);
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Logs Paused');
+    } else if (data === 'adm:logs_resume') {
+      await updateSetting(env.DB, 'logs_enabled', true);
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Logs Resumed');
+    } else if (data === 'adm:logs_test') {
+      await sendPublicLog(
+        env.DB,
+        env,
+        `🧪 <b>𝐓𝐞𝐬𝐭 𝐋𝐨𝐠 𝐏𝐢𝐧𝐠</b>\n<blockquote>🆔 <b>Triggered By UID:</b> <code>${userId}</code>\n📌 <b>Status:</b> Nominal</blockquote>`
+      );
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Test log sent!');
+    } else {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    }
+
+    const settings = await getSettings(env.DB, env);
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `📜 <b>𝐋𝐨𝐠𝐬 𝐌𝐚𝐧𝐚𝐠𝐞𝐦𝐞𝐧𝐭</b>\n\n` +
+        `<blockquote>` +
+        `📡 <b>Status:</b> ${settings.logs_enabled ? '🟢 Active' : '⏸️ Paused'}\n` +
+        `💬 <b>Target Group ID:</b> <code>${escapeHtml(settings.logs_channel_id)}</code>` +
+        `</blockquote>`,
+      [
+        [
+          { text: '🧪 Test Logging', callback_data: 'adm:logs_test', style: 'primary' },
+          { text: '⏸️ Pause', callback_data: 'adm:logs_pause', style: 'danger' },
+          { text: '▶️ Resume', callback_data: 'adm:logs_resume', style: 'success' },
+        ],
+        [{ text: '🆔 Set Channel ID', callback_data: 'adm:logs_set_id', style: 'primary' }],
+        [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
+      ]
+    );
+    return true;
+  }
+
+  if (data === 'adm:logs_set_id') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'adm:set_logs_channel');
+    await sendMessage(env.BOT_TOKEN, chatId, '🆔 Reply with new Logs Group Chat ID (e.g. <code>-5448192668</code>):');
+    return true;
+  }
+
+  // 8. Set Rates
+  if (data === 'adm:rates') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    const s = await getSettings(env.DB, env);
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `⚙️ <b>𝐄𝐜𝐨𝐧𝐨𝐦𝐲 𝐑𝐚𝐭𝐞𝐬</b>\n\n` +
+        `<blockquote>` +
+        `🎁 <b>Signup Bonus:</b> ₹${s.signup_bonus}\n` +
+        `🤝 <b>Per Refer Bonus:</b> ₹${s.refer_bonus}\n` +
+        `🏦 <b>Min Withdraw:</b> ₹${s.min_withdraw}` +
+        `</blockquote>`,
+      [
+        [
+          { text: 'Set Signup Bonus', callback_data: 'adm:rate_set:signup', style: 'success' },
+          { text: 'Set Per Refer', callback_data: 'adm:rate_set:refer', style: 'success' },
+        ],
+        [
+          { text: 'Set Min Withdraw', callback_data: 'adm:rate_set:min_wd', style: 'primary' },
+          { text: '🔄 View Rates', callback_data: 'adm:rates', style: 'primary' },
+        ],
+        [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
+      ]
+    );
+    return true;
+  }
+
+  if (data.startsWith('adm:rate_set:')) {
+    const kind = data.split(':')[2];
+    const mapAction =
+      kind === 'signup'
+        ? 'adm:rate_signup'
+        : kind === 'refer'
+          ? 'adm:rate_refer'
+          : 'adm:rate_min_wd';
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, mapAction);
+    await sendMessage(env.BOT_TOKEN, chatId, `✏️ Reply with new numeric value for <b>${kind}</b>:`);
+    return true;
+  }
+
+  // 9. Device Clusters
+  if (data.startsWith('adm:clusters:')) {
+    const offset = Math.max(0, Number(data.split(':')[2] || 0));
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    const rows = await env.DB.prepare(
+      `SELECT * FROM devices WHERE account_count > 1 ORDER BY account_count DESC, last_seen_at DESC LIMIT 5 OFFSET ?`
+    )
+      .bind(offset * 5)
+      .all<DeviceRow>();
+    const clusters = rows.results || [];
+    const textLines = clusters
+      .map(
+        (d) =>
+          `• <code>${d.device_hash.slice(0, 12)}...</code> | Accs: <b>${d.account_count}</b> | ${d.is_banned ? '🚫 BANNED' : d.is_flagged ? '⚠️ FLAGGED' : 'OK'}\n  UIDs: <code>${escapeHtml(d.linked_uids)}</code>`
+      )
+      .join('\n\n');
+
+    const kb: StyledInlineKeyboardButton[][] = clusters.map((d) => [
+      {
+        text: `${d.is_banned ? 'Unban' : 'Ban/Flag'} ${d.device_hash.slice(0, 8)} (${d.account_count} acc)`,
+        callback_data: `adm:dev_toggle:${d.device_hash.slice(0, 16)}`,
+        style: d.is_banned ? 'success' : 'danger',
+      },
+    ]);
+    kb.push([
+      { text: '🔄 Reset Device Link', callback_data: 'adm:dev_reset_ask', style: 'primary' },
+      { text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' },
+    ]);
+
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `🛡️ <b>𝐃𝐞𝐯𝐢𝐜𝐞 𝐂𝐥𝐮𝐬𝐭𝐞𝐫𝐬 (&gt;1 Account)</b>\n\n` +
+        (textLines || '<i>No multi-account clusters detected yet.</i>'),
+      kb
+    );
+    return true;
+  }
+
+  if (data.startsWith('adm:dev_toggle:')) {
+    const prefix = data.split(':')[2];
+    const dev = await env.DB.prepare('SELECT * FROM devices WHERE device_hash LIKE ? LIMIT 1')
+      .bind(`${prefix}%`)
+      .first<DeviceRow>();
+    if (!dev) {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Device not found', true);
+      return true;
+    }
+    const nextBan = dev.is_banned ? 0 : 1;
+    await env.DB.prepare(
+      'UPDATE devices SET is_banned = ?, is_flagged = 1 WHERE device_hash = ?'
+    )
+      .bind(nextBan, dev.device_hash)
+      .run();
+    await answerCallbackQuery(
+      env.BOT_TOKEN,
+      cb.id,
+      nextBan ? '🚫 Device Banned' : '✅ Device Unbanned'
+    );
+    return true;
+  }
+
+  if (data === 'adm:dev_reset_ask') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'adm:reset_device');
+    await sendMessage(
+      env.BOT_TOKEN,
+      chatId,
+      '🔄 Reply with a User ID (`UID`) or Device Hash prefix to unlink/reset:'
+    );
+    return true;
+  }
+
+  // 10. Gift Codes
+  if (data === 'adm:gifts') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    const rows = await env.DB.prepare(
+      'SELECT * FROM gift_codes WHERE is_active = 1 ORDER BY created_at DESC LIMIT 10'
+    ).all<GiftCodeRow>();
+    const listText = (rows.results || [])
+      .map((g) => `• <code>${escapeHtml(g.code)}</code> — ₹${g.amount} (${g.used_count}/${g.max_uses})`)
+      .join('\n');
+
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `🎁 <b>𝐆𝐢𝐟𝐭 𝐂𝐨𝐝𝐞𝐬</b>\n\n<blockquote>${listText || 'No active gift codes.'}</blockquote>`,
+      [
+        [
+          { text: '➕ Create Code', callback_data: 'adm:gift_create', style: 'success' },
+          { text: '🚫 Disable Code', callback_data: 'adm:gift_disable', style: 'danger' },
+        ],
+        [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
+      ]
+    );
+    return true;
+  }
+
+  if (data === 'adm:gift_create') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'adm:create_gift');
+    await sendMessage(
+      env.BOT_TOKEN,
+      chatId,
+      '🎁 Reply with <code>CODE AMOUNT MAX_USES</code> (e.g. <code>LOOT25 10 50</code>):'
+    );
+    return true;
+  }
+
+  if (data === 'adm:gift_disable') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, 'adm:disable_gift');
+    await sendMessage(env.BOT_TOKEN, chatId, '🚫 Reply with the Gift Code to disable:');
+    return true;
+  }
+
+  return false;
+}
