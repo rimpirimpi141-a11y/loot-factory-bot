@@ -3,24 +3,23 @@ main = "src/index.ts"
 compatibility_date = "2024-11-01"
 compatibility_flags = ["nodejs_compat"]
 
-# Native Cloudflare D1 Binding
+[assets]
+directory = "../dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = true
+
 [[d1_databases]]
 binding = "DB"
 database_name = "loot_factory_db"
 database_id = "523f7bbb-efb0-4de9-888b-9574d68bd468"
 
-# Public non-secret configuration variables
-# Secret BOT_TOKEN MUST be configured via:
-#   npx wrangler secret put BOT_TOKEN
 [vars]
 BOT_NAME = "Loot Factory"
 OWNER_ID = "8838351233"
 LOGS_GROUP_ID = "-5448192668"
-# Optional comma-separated fallback channels (e.g. "@loot_factory_official,-1001234567890")
+VERIFY_APP_URL = "https://loot-factory.ai.studio/"
 FORCE_CHANNELS = ""
-# Optional override URL for /verify Mini App (defaults to same-origin /verify)
-VERIFY_APP_URL = ""
 
-# Dead-man's-switch cron trigger to resume any interrupted broadcast_jobs cursor
 [triggers]
 crons = ["*/2 * * * *"]

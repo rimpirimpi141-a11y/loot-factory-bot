@@ -1,5 +1,6 @@
 export interface Env {
   DB: D1Database;
+  ASSETS?: Fetcher;
   BOT_TOKEN: string;
   BOT_NAME?: string;
   OWNER_ID?: string;

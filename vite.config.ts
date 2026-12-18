@@ -10,8 +10,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      // "/src/assets/images/..." still resolve in production builds.
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
@@ -24,6 +23,45 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+
+          // Emit synchronized dist/wrangler.json so Cloudflare Workers Builds
+          // auto-bind DB, vars, and run_worker_first routing consistently.
+          if (fs.existsSync(distDir)) {
+            const distWrangler = {
+              name: 'loot-factory-bot',
+              main: '../worker/src/index.ts',
+              compatibility_date: '2024-11-01',
+              compatibility_flags: ['nodejs_compat'],
+              assets: {
+                directory: '.',
+                binding: 'ASSETS',
+                not_found_handling: 'single-page-application',
+                run_worker_first: true,
+              },
+              d1_databases: [
+                {
+                  binding: 'DB',
+                  database_name: 'loot_factory_db',
+                  database_id: '523f7bbb-efb0-4de9-888b-9574d68bd468',
+                },
+              ],
+              vars: {
+                BOT_NAME: 'Loot Factory',
+                OWNER_ID: '8838351233',
+                LOGS_GROUP_ID: '-5448192668',
+                VERIFY_APP_URL: 'https://loot-factory.ai.studio/',
+                FORCE_CHANNELS: '',
+              },
+              triggers: {
+                crons: ['*/2 * * * *'],
+              },
+            };
+            fs.writeFileSync(
+              path.join(distDir, 'wrangler.json'),
+              JSON.stringify(distWrangler, null, 2) + '\n',
+              'utf8'
+            );
           }
         },
       },

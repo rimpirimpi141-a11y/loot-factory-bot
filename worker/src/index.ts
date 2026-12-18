@@ -26,13 +26,13 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
 
-    // 1. Health / Root summary
-    if (request.method === 'GET' && (pathname === '/' || pathname === '/health')) {
+    // 1. Health Endpoint (always handled by Worker)
+    if (request.method === 'GET' && pathname === '/health') {
       return Response.json({
         ok: true,
         service: env.BOT_NAME || 'Loot Factory',
         ownerId: getOwnerId(env),
-        routes: ['/webhook', '/verify', '/api/verify-device'],
+        routes: ['/webhook', '/verify', '/api/verify-device', '/internal/broadcast-tick'],
       });
     }
 
@@ -74,7 +74,6 @@ export default {
 
         if (update.message) {
           const msg = update.message;
-          // Only process private chats for bot interaction
           if (msg.chat.type === 'private') {
             const text = (msg.text || '').trim();
 
@@ -86,7 +85,6 @@ export default {
                 await openAdminPanel(env, msg.chat.id, msg.from.id);
               }
             } else {
-              // Check pending admin input first, then normal user buttons/actions
               const handledByAdmin =
                 msg.from && (await isAdmin(env.DB, env, msg.from.id))
                   ? await handleAdminTextInput(env, ctx, msg, url.origin)
@@ -108,8 +106,22 @@ export default {
         return Response.json({ ok: true });
       } catch (err) {
         console.error('Webhook processing error:', err);
-        return Response.json({ ok: true }); // Acknowledge 200 to prevent Telegram retry storm
+        return Response.json({ ok: true });
       }
+    }
+
+    // 6. Serve static Vite Mini App assets (e.g. /, /assets/*) when ASSETS binding is present
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
+    if (request.method === 'GET' && pathname === '/') {
+      return Response.json({
+        ok: true,
+        service: env.BOT_NAME || 'Loot Factory',
+        ownerId: getOwnerId(env),
+        routes: ['/webhook', '/verify', '/api/verify-device'],
+      });
     }
 
     return new Response('Not Found', { status: 404 });
