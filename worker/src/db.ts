@@ -11,6 +11,17 @@ import {
   WithdrawalRow,
 } from './types';
 
+export interface SchemaHealthReport {
+  ok: boolean;
+  ranAt: number;
+  cached: boolean;
+  addedColumns: string[];
+  backfilled: string[];
+  settingsMode: 'kv' | 'wide';
+  userColumns: string[];
+  giftCodeColumns: string[];
+}
+
 export function getOwnerId(env: Env): number {
   const parsed = Number(env.OWNER_ID || LOCKED_OWNER_ID);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : LOCKED_OWNER_ID;
@@ -20,50 +31,498 @@ export function getDefaultLogsGroupId(env: Env): string {
   return (env.LOGS_GROUP_ID || LOCKED_LOGS_GROUP_ID).trim();
 }
 
+// Isolate-level memoization so ensureSchema runs once per Worker isolate lifetime
+let schemaReadyPromise: Promise<SchemaHealthReport> | null = null;
+let lastSchemaReport: SchemaHealthReport | null = null;
+
 /**
- * Inspects `settings` table layout without modifying DDL so it seamlessly supports
- * both key-value (`key`, `value`) and wide-column single-row schemas.
+ * Resets the isolate-level memoized schema guard so the next ensureSchema(db)
+ * re-inspects D1 PRAGMAs and re-applies any missing columns or default seeds.
  */
-async function detectSettingsMode(db: D1Database): Promise<'kv' | 'wide'> {
+export function resetSchemaCache(): void {
+  schemaReadyPromise = null;
+  lastSchemaReport = null;
+}
+
+async function getTableColumns(
+  db: D1Database,
+  table: 'users' | 'gift_codes' | 'settings'
+): Promise<Set<string>> {
   try {
-    const info = await db.prepare('PRAGMA table_info(settings)').all<{ name: string }>();
-    const cols = new Set((info.results || []).map((c) => c.name.toLowerCase()));
-    if (cols.has('key') && cols.has('value')) return 'kv';
-    if (cols.has('signup_bonus') || cols.has('refer_bonus')) return 'wide';
+    const info = await db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all<{ name: string }>();
+    return new Set((info.results || []).map((c) => String(c.name).toLowerCase()));
   } catch {
-    // Fallback to kv
+    return new Set<string>();
+  }
+}
+
+async function safeAddColumn(
+  db: D1Database,
+  table: 'users' | 'gift_codes' | 'settings',
+  existingCols: Set<string>,
+  columnName: string,
+  sqlTypeAndDefault: string,
+  addedColumns: string[]
+): Promise<boolean> {
+  if (existingCols.has(columnName.toLowerCase())) return false;
+  try {
+    // SQLite/D1 ALTER TABLE only permits constant defaults (never unixepoch())
+    await db
+      .prepare(`ALTER TABLE ${table} ADD COLUMN ${columnName} ${sqlTypeAndDefault}`)
+      .run();
+    existingCols.add(columnName.toLowerCase());
+    addedColumns.push(`${table}.${columnName}`);
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/duplicate column/i.test(msg)) {
+      existingCols.add(columnName.toLowerCase());
+      return false;
+    }
+    throw err;
+  }
+}
+
+async function runSchemaBootstrap(
+  db: D1Database,
+  logsGroupId: string,
+  ownerId: number
+): Promise<SchemaHealthReport> {
+  const addedColumns: string[] = [];
+  const backfilled: string[] = [];
+
+  // 1. Ensure all 9 live tables exist non-destructively (safe on empty or live D1)
+  const ddlStatements = [
+    `CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at INTEGER DEFAULT (unixepoch())
+    )`,
+    `CREATE TABLE IF NOT EXISTS users (
+      user_id INTEGER PRIMARY KEY,
+      username TEXT,
+      first_name TEXT,
+      referred_by INTEGER,
+      balance REAL NOT NULL DEFAULT 0,
+      total_earned REAL NOT NULL DEFAULT 0,
+      total_withdrawn REAL NOT NULL DEFAULT 0,
+      referral_count INTEGER NOT NULL DEFAULT 0,
+      upi_id TEXT,
+      channel_verified INTEGER NOT NULL DEFAULT 0,
+      device_verified INTEGER NOT NULL DEFAULT 0,
+      signup_credited INTEGER NOT NULL DEFAULT 0,
+      refer_credited INTEGER NOT NULL DEFAULT 0,
+      device_hash TEXT,
+      is_banned INTEGER NOT NULL DEFAULT 0,
+      pending_action TEXT,
+      last_bonus_at INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      last_seen_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
+    `CREATE TABLE IF NOT EXISTS devices (
+      device_hash TEXT PRIMARY KEY,
+      first_uid INTEGER NOT NULL,
+      account_count INTEGER NOT NULL DEFAULT 1,
+      linked_uids TEXT NOT NULL DEFAULT '[]',
+      is_flagged INTEGER NOT NULL DEFAULT 0,
+      is_banned INTEGER NOT NULL DEFAULT 0,
+      signals_json TEXT,
+      last_seen_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
+    `CREATE TABLE IF NOT EXISTS admins (
+      user_id INTEGER PRIMARY KEY,
+      added_by INTEGER,
+      role TEXT NOT NULL DEFAULT 'admin',
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
+    `CREATE TABLE IF NOT EXISTS force_channels (
+      channel_id TEXT PRIMARY KEY,
+      title TEXT,
+      invite_link TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
+    `CREATE TABLE IF NOT EXISTS withdrawals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      amount REAL NOT NULL,
+      upi_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      processed_by INTEGER,
+      note TEXT,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
+    `CREATE TABLE IF NOT EXISTS gift_codes (
+      code TEXT PRIMARY KEY,
+      amount REAL NOT NULL,
+      max_uses INTEGER NOT NULL DEFAULT 1,
+      used_count INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
+    `CREATE TABLE IF NOT EXISTS gift_claims (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      amount REAL NOT NULL,
+      claimed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      UNIQUE(code, user_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS broadcast_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      admin_id INTEGER NOT NULL,
+      message_html TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'running',
+      last_user_id INTEGER NOT NULL DEFAULT 0,
+      total_users INTEGER NOT NULL DEFAULT 0,
+      sent_count INTEGER NOT NULL DEFAULT 0,
+      blocked_count INTEGER NOT NULL DEFAULT 0,
+      deactivated_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      next_retry_at INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
+  ];
+
+  for (const sql of ddlStatements) {
+    await db.prepare(sql).run();
+  }
+
+  // 2. Inspect `users` columns via PRAGMA table_info(users) & heal missing columns
+  const userCols = await getTableColumns(db, 'users');
+  const userColumnSpecs: Array<[string, string]> = [
+    ['username', 'TEXT'],
+    ['first_name', 'TEXT'],
+    ['referred_by', 'INTEGER'],
+    ['balance', 'REAL DEFAULT 0'],
+    ['total_earned', 'REAL DEFAULT 0'],
+    ['total_withdrawn', 'REAL DEFAULT 0'],
+    ['referral_count', 'INTEGER DEFAULT 0'],
+    ['upi_id', 'TEXT'],
+    ['channel_verified', 'INTEGER DEFAULT 0'],
+    ['device_verified', 'INTEGER DEFAULT 0'],
+    ['signup_credited', 'INTEGER DEFAULT 0'],
+    ['refer_credited', 'INTEGER DEFAULT 0'],
+    ['device_hash', 'TEXT'],
+    ['is_banned', 'INTEGER DEFAULT 0'],
+    ['pending_action', 'TEXT'],
+    ['last_bonus_at', 'INTEGER DEFAULT 0'],
+    ['created_at', 'INTEGER'],
+    ['last_seen_at', 'INTEGER'],
+    ['updated_at', 'INTEGER'],
+  ];
+
+  for (const [col, spec] of userColumnSpecs) {
+    await safeAddColumn(db, 'users', userCols, col, spec, addedColumns);
+  }
+
+  // Backfill `users.created_at` from legacy `joined_at` via COALESCE
+  if (userCols.has('joined_at')) {
+    const res = await db
+      .prepare(
+        `UPDATE users
+         SET created_at = COALESCE(NULLIF(created_at, 0), NULLIF(joined_at, 0), unixepoch())
+         WHERE created_at IS NULL OR created_at = 0`
+      )
+      .run();
+    if ((res.meta?.changes ?? 0) > 0) backfilled.push('users.created_at<-joined_at');
+  } else {
+    await db
+      .prepare(
+        `UPDATE users
+         SET created_at = COALESCE(NULLIF(created_at, 0), unixepoch())
+         WHERE created_at IS NULL OR created_at = 0`
+      )
+      .run();
+  }
+
+  // Backfill `users.last_seen_at` from legacy `last_seen` via COALESCE
+  if (userCols.has('last_seen')) {
+    const res = await db
+      .prepare(
+        `UPDATE users
+         SET last_seen_at = COALESCE(NULLIF(last_seen_at, 0), NULLIF(last_seen, 0), NULLIF(created_at, 0), unixepoch())
+         WHERE last_seen_at IS NULL OR last_seen_at = 0`
+      )
+      .run();
+    if ((res.meta?.changes ?? 0) > 0) backfilled.push('users.last_seen_at<-last_seen');
+  } else {
+    await db
+      .prepare(
+        `UPDATE users
+         SET last_seen_at = COALESCE(NULLIF(last_seen_at, 0), NULLIF(created_at, 0), unixepoch())
+         WHERE last_seen_at IS NULL OR last_seen_at = 0`
+      )
+      .run();
+  }
+
+  await db
+    .prepare(
+      `UPDATE users
+       SET updated_at = COALESCE(NULLIF(updated_at, 0), NULLIF(last_seen_at, 0), unixepoch())
+       WHERE updated_at IS NULL OR updated_at = 0`
+    )
+    .run();
+
+  // 3. Inspect `gift_codes` columns via PRAGMA table_info(gift_codes) & heal missing columns
+  const giftCols = await getTableColumns(db, 'gift_codes');
+  const giftColumnSpecs: Array<[string, string]> = [
+    ['max_uses', 'INTEGER DEFAULT 1'],
+    ['used_count', 'INTEGER DEFAULT 0'],
+    ['is_active', 'INTEGER DEFAULT 1'],
+    ['created_by', 'INTEGER'],
+    ['created_at', 'INTEGER'],
+  ];
+
+  for (const [col, spec] of giftColumnSpecs) {
+    await safeAddColumn(db, 'gift_codes', giftCols, col, spec, addedColumns);
+  }
+
+  // Backfill `gift_codes.max_uses` from legacy `max_claims` via COALESCE
+  if (giftCols.has('max_claims')) {
+    const res = await db
+      .prepare(
+        `UPDATE gift_codes
+         SET max_uses = COALESCE(NULLIF(max_uses, 0), NULLIF(max_claims, 0), 1)
+         WHERE max_uses IS NULL OR max_uses <= 0`
+      )
+      .run();
+    if ((res.meta?.changes ?? 0) > 0) backfilled.push('gift_codes.max_uses<-max_claims');
+  } else {
+    await db
+      .prepare(
+        `UPDATE gift_codes
+         SET max_uses = COALESCE(NULLIF(max_uses, 0), 1)
+         WHERE max_uses IS NULL OR max_uses <= 0`
+      )
+      .run();
+  }
+
+  // Backfill `gift_codes.used_count` from legacy `claimed_count` via COALESCE
+  if (giftCols.has('claimed_count')) {
+    const res = await db
+      .prepare(
+        `UPDATE gift_codes
+         SET used_count = COALESCE(used_count, claimed_count, 0)
+         WHERE used_count IS NULL`
+      )
+      .run();
+    if ((res.meta?.changes ?? 0) > 0) backfilled.push('gift_codes.used_count<-claimed_count');
+  } else {
+    await db
+      .prepare(
+        `UPDATE gift_codes
+         SET used_count = COALESCE(used_count, 0)
+         WHERE used_count IS NULL`
+      )
+      .run();
+  }
+
+  await db
+    .prepare(
+      `UPDATE gift_codes
+       SET created_at = COALESCE(NULLIF(created_at, 0), unixepoch())
+       WHERE created_at IS NULL OR created_at = 0`
+    )
+    .run();
+
+  // 4. Inspect `settings` table layout and seed default rows via INSERT OR IGNORE
+  const settingsCols = await getTableColumns(db, 'settings');
+  const settingsMode: 'kv' | 'wide' =
+    settingsCols.has('key') && settingsCols.has('value')
+      ? 'kv'
+      : settingsCols.has('signup_bonus') ||
+          settingsCols.has('welcome_bonus') ||
+          settingsCols.has('refer_bonus')
+        ? 'wide'
+        : 'kv';
+
+  if (settingsMode === 'kv') {
+    await safeAddColumn(db, 'settings', settingsCols, 'updated_at', 'INTEGER', addedColumns);
+
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO settings (key, value) VALUES
+         ('welcome_bonus', '5'),
+         ('signup_bonus', '5'),
+         ('refer_bonus', '5'),
+         ('min_withdraw', '20'),
+         ('daily_bonus', '1'),
+         ('maintenance', '0'),
+         ('verify_required', '1'),
+         ('logs_enabled', '1'),
+         ('logs_channel_id', ?),
+         ('strict_force_join', '1')`
+      )
+      .bind(logsGroupId)
+      .run();
+  }
+
+  // 5. Ensure primary owner exists in admins table without overwriting anything
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO admins (user_id, added_by, role) VALUES (?, ?, 'owner')`
+    )
+    .bind(ownerId, ownerId)
+    .run();
+
+  // 6. Helpful non-destructive indexes (safe if already present)
+  const indexStatements = [
+    'CREATE INDEX IF NOT EXISTS idx_users_banned_id ON users (is_banned, user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_users_device_hash ON users (device_hash)',
+    'CREATE INDEX IF NOT EXISTS idx_withdrawals_status_id ON withdrawals (status, id)',
+    'CREATE INDEX IF NOT EXISTS idx_devices_cluster ON devices (account_count, last_seen_at)',
+    'CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, id)',
+  ];
+  for (const idx of indexStatements) {
+    try {
+      await db.prepare(idx).run();
+    } catch {
+      // Ignore index creation conflicts on exotic legacy schemas
+    }
+  }
+
+  return {
+    ok: true,
+    ranAt: Math.floor(Date.now() / 1000),
+    cached: false,
+    addedColumns,
+    backfilled,
+    settingsMode,
+    userColumns: Array.from(userCols).sort(),
+    giftCodeColumns: Array.from(giftCols).sort(),
+  };
+}
+
+/**
+ * Memoized self-healing D1 schema guard.
+ * Runs once per Worker isolate lifetime unless `force: true` is passed by an admin recheck.
+ * Never caches rejected promises so transient D1 hiccups can recover on the next request.
+ */
+export async function ensureSchema(
+  db: D1Database,
+  options?: { force?: boolean; logsGroupId?: string; ownerId?: number }
+): Promise<SchemaHealthReport> {
+  if (options?.force) {
+    resetSchemaCache();
+  }
+
+  if (schemaReadyPromise) {
+    const report = await schemaReadyPromise;
+    return { ...report, cached: true };
+  }
+
+  const logsGroupId = (options?.logsGroupId || LOCKED_LOGS_GROUP_ID).trim();
+  const ownerId = options?.ownerId || LOCKED_OWNER_ID;
+
+  schemaReadyPromise = runSchemaBootstrap(db, logsGroupId, ownerId)
+    .then((report) => {
+      lastSchemaReport = report;
+      return report;
+    })
+    .catch((err) => {
+      schemaReadyPromise = null;
+      throw err;
+    });
+
+  return schemaReadyPromise;
+}
+
+/**
+ * Normalizes a raw `users` row (including legacy column aliases like `joined_at`/`last_seen`)
+ * so downstream code never encounters undefined timestamps or NaN balances.
+ */
+function normalizeUserRow(raw: Record<string, unknown>): UserRow {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const createdAt =
+    Number(raw.created_at ?? raw.joined_at ?? nowSec) || nowSec;
+  const lastSeenAt =
+    Number(raw.last_seen_at ?? raw.last_seen ?? createdAt) || createdAt;
+  const updatedAt =
+    Number(raw.updated_at ?? lastSeenAt) || lastSeenAt;
+
+  return {
+    user_id: Number(raw.user_id ?? raw.id ?? 0),
+    username: raw.username != null ? String(raw.username) : null,
+    first_name: raw.first_name != null ? String(raw.first_name) : null,
+    referred_by: raw.referred_by != null ? Number(raw.referred_by) : null,
+    balance: Number(raw.balance ?? 0) || 0,
+    total_earned: Number(raw.total_earned ?? 0) || 0,
+    total_withdrawn: Number(raw.total_withdrawn ?? 0) || 0,
+    referral_count: Number(raw.referral_count ?? 0) || 0,
+    upi_id: raw.upi_id != null ? String(raw.upi_id) : null,
+    channel_verified: Number(raw.channel_verified ?? 0) ? 1 : 0,
+    device_verified: Number(raw.device_verified ?? 0) ? 1 : 0,
+    signup_credited: Number(raw.signup_credited ?? 0) ? 1 : 0,
+    refer_credited: Number(raw.refer_credited ?? 0) ? 1 : 0,
+    device_hash: raw.device_hash != null ? String(raw.device_hash) : null,
+    is_banned: Number(raw.is_banned ?? 0) ? 1 : 0,
+    pending_action: raw.pending_action != null ? String(raw.pending_action) : null,
+    last_bonus_at: Number(raw.last_bonus_at ?? 0) || 0,
+    created_at: createdAt,
+    last_seen_at: lastSeenAt,
+    updated_at: updatedAt,
+  };
+}
+
+/**
+ * Normalizes a raw `gift_codes` row (including legacy aliases `max_claims`/`claimed_count`).
+ */
+function normalizeGiftCodeRow(raw: Record<string, unknown>): GiftCodeRow {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const maxUses = Math.max(1, Number(raw.max_uses ?? raw.max_claims ?? 1) || 1);
+  const usedCount = Math.max(0, Number(raw.used_count ?? raw.claimed_count ?? 0) || 0);
+
+  return {
+    code: String(raw.code ?? '').toUpperCase(),
+    amount: Number(raw.amount ?? 0) || 0,
+    max_uses: maxUses,
+    used_count: usedCount,
+    is_active: Number(raw.is_active ?? 1) ? 1 : 0,
+    created_by: raw.created_by != null ? Number(raw.created_by) : null,
+    created_at: Number(raw.created_at ?? nowSec) || nowSec,
+  };
+}
+
+async function detectSettingsMode(db: D1Database): Promise<'kv' | 'wide'> {
+  if (lastSchemaReport) return lastSchemaReport.settingsMode;
+  const cols = await getTableColumns(db, 'settings');
+  if (cols.has('key') && cols.has('value')) return 'kv';
+  if (cols.has('signup_bonus') || cols.has('welcome_bonus') || cols.has('refer_bonus')) {
+    return 'wide';
   }
   return 'kv';
 }
 
 export async function getSettings(db: D1Database, env: Env): Promise<BotSettings> {
   const defaults: BotSettings = {
+    welcome_bonus: 5,
     signup_bonus: 5,
     refer_bonus: 5,
     min_withdraw: 20,
     daily_bonus: 1,
+    maintenance: false,
+    verify_required: true,
     logs_enabled: true,
     logs_channel_id: getDefaultLogsGroupId(env),
     strict_force_join: true,
   };
 
   try {
+    await ensureSchema(db, {
+      logsGroupId: defaults.logs_channel_id,
+      ownerId: getOwnerId(env),
+    });
+
     const mode = await detectSettingsMode(db);
     if (mode === 'kv') {
-      await db
-        .prepare(
-          `INSERT OR IGNORE INTO settings (key, value) VALUES
-           ('signup_bonus', '5'),
-           ('refer_bonus', '5'),
-           ('min_withdraw', '20'),
-           ('daily_bonus', '1'),
-           ('logs_enabled', '1'),
-           ('logs_channel_id', ?),
-           ('strict_force_join', '1')`
-        )
-        .bind(defaults.logs_channel_id)
-        .run();
-
       const rows = await db
         .prepare('SELECT key, value FROM settings')
         .all<{ key: string; value: string }>();
@@ -73,30 +532,44 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
         map.set(r.key, r.value);
       }
 
+      const rawBonus =
+        map.get('signup_bonus') ?? map.get('welcome_bonus') ?? String(defaults.welcome_bonus);
+      const parsedBonus = Number(rawBonus);
+      const bonusVal = Number.isFinite(parsedBonus) && parsedBonus >= 0 ? parsedBonus : 5;
+
       return {
-        signup_bonus: Number(map.get('signup_bonus') ?? defaults.signup_bonus) || 5,
+        welcome_bonus: bonusVal,
+        signup_bonus: bonusVal,
         refer_bonus: Number(map.get('refer_bonus') ?? defaults.refer_bonus) || 5,
         min_withdraw: Number(map.get('min_withdraw') ?? defaults.min_withdraw) || 20,
         daily_bonus: Number(map.get('daily_bonus') ?? defaults.daily_bonus) || 1,
+        maintenance: (map.get('maintenance') ?? '0') === '1',
+        verify_required: (map.get('verify_required') ?? '1') !== '0',
         logs_enabled: (map.get('logs_enabled') ?? '1') !== '0',
         logs_channel_id: (map.get('logs_channel_id') || defaults.logs_channel_id).trim(),
         strict_force_join: (map.get('strict_force_join') ?? '1') !== '0',
       };
-    } else {
-      const row = await db
-        .prepare('SELECT * FROM settings LIMIT 1')
-        .first<Record<string, unknown>>();
-      if (!row) return defaults;
-      return {
-        signup_bonus: Number(row.signup_bonus ?? defaults.signup_bonus) || 5,
-        refer_bonus: Number(row.refer_bonus ?? defaults.refer_bonus) || 5,
-        min_withdraw: Number(row.min_withdraw ?? defaults.min_withdraw) || 20,
-        daily_bonus: Number(row.daily_bonus ?? defaults.daily_bonus) || 1,
-        logs_enabled: Number(row.logs_enabled ?? 1) !== 0,
-        logs_channel_id: String(row.logs_channel_id || defaults.logs_channel_id).trim(),
-        strict_force_join: Number(row.strict_force_join ?? 1) !== 0,
-      };
     }
+
+    const row = await db
+      .prepare('SELECT * FROM settings LIMIT 1')
+      .first<Record<string, unknown>>();
+    if (!row) return defaults;
+    const rawBonus = Number(row.signup_bonus ?? row.welcome_bonus ?? defaults.welcome_bonus);
+    const bonusVal = Number.isFinite(rawBonus) && rawBonus >= 0 ? rawBonus : 5;
+
+    return {
+      welcome_bonus: bonusVal,
+      signup_bonus: bonusVal,
+      refer_bonus: Number(row.refer_bonus ?? defaults.refer_bonus) || 5,
+      min_withdraw: Number(row.min_withdraw ?? defaults.min_withdraw) || 20,
+      daily_bonus: Number(row.daily_bonus ?? defaults.daily_bonus) || 1,
+      maintenance: Number(row.maintenance ?? 0) === 1,
+      verify_required: Number(row.verify_required ?? 1) !== 0,
+      logs_enabled: Number(row.logs_enabled ?? 1) !== 0,
+      logs_channel_id: String(row.logs_channel_id || defaults.logs_channel_id).trim(),
+      strict_force_join: Number(row.strict_force_join ?? 1) !== 0,
+    };
   } catch {
     return defaults;
   }
@@ -107,38 +580,57 @@ export async function updateSetting(
   key: keyof BotSettings,
   value: string | number | boolean
 ): Promise<void> {
+  await ensureSchema(db);
   const normalized =
     typeof value === 'boolean' ? (value ? '1' : '0') : String(value);
   const mode = await detectSettingsMode(db);
+
   if (mode === 'kv') {
-    await db
-      .prepare(
-        `INSERT INTO settings (key, value, updated_at)
-         VALUES (?, ?, unixepoch())
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()`
-      )
-      .bind(key, normalized)
-      .run();
-  } else {
-    const allowedColumns: ReadonlySet<string> = new Set([
-      'signup_bonus',
-      'refer_bonus',
-      'min_withdraw',
-      'daily_bonus',
-      'logs_enabled',
-      'logs_channel_id',
-      'strict_force_join',
-    ]);
-    if (!allowedColumns.has(key)) return;
-    await db
-      .prepare(`UPDATE settings SET ${key} = ?`)
-      .bind(typeof value === 'boolean' ? (value ? 1 : 0) : value)
-      .run();
+    const keysToUpdate: string[] =
+      key === 'signup_bonus' || key === 'welcome_bonus'
+        ? ['signup_bonus', 'welcome_bonus']
+        : [key];
+
+    for (const targetKey of keysToUpdate) {
+      await db
+        .prepare(
+          `INSERT INTO settings (key, value, updated_at)
+           VALUES (?, ?, unixepoch())
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()`
+        )
+        .bind(targetKey, normalized)
+        .run();
+    }
+    return;
   }
+
+  const allowedColumns: ReadonlySet<string> = new Set([
+    'welcome_bonus',
+    'signup_bonus',
+    'refer_bonus',
+    'min_withdraw',
+    'daily_bonus',
+    'maintenance',
+    'verify_required',
+    'logs_enabled',
+    'logs_channel_id',
+    'strict_force_join',
+  ]);
+  if (!allowedColumns.has(key)) return;
+  const cols = await getTableColumns(db, 'settings');
+  if (!cols.has(key)) return;
+  await db
+    .prepare(`UPDATE settings SET ${key} = ?`)
+    .bind(typeof value === 'boolean' ? (value ? 1 : 0) : value)
+    .run();
 }
 
 export async function isAdmin(db: D1Database, env: Env, userId: number): Promise<boolean> {
   if (userId === getOwnerId(env)) return true;
+  await ensureSchema(db, {
+    logsGroupId: getDefaultLogsGroupId(env),
+    ownerId: getOwnerId(env),
+  });
   const row = await db
     .prepare('SELECT user_id FROM admins WHERE user_id = ?')
     .bind(userId)
@@ -155,33 +647,41 @@ export async function ensureUser(
     referredBy?: number | null;
   }
 ): Promise<{ user: UserRow; isNew: boolean }> {
-  const existing = await db
+  await ensureSchema(db);
+
+  const existingRaw = await db
     .prepare('SELECT * FROM users WHERE user_id = ?')
     .bind(params.userId)
-    .first<UserRow>();
+    .first<Record<string, unknown>>();
 
-  if (existing) {
+  if (existingRaw) {
     await db
       .prepare(
         `UPDATE users
          SET username = COALESCE(?, username),
              first_name = COALESCE(?, first_name),
+             created_at = COALESCE(NULLIF(created_at, 0), unixepoch()),
+             last_seen_at = unixepoch(),
              updated_at = unixepoch()
          WHERE user_id = ?`
       )
       .bind(params.username ?? null, params.firstName ?? null, params.userId)
       .run();
-    const refreshed = await db
+
+    const refreshedRaw = await db
       .prepare('SELECT * FROM users WHERE user_id = ?')
       .bind(params.userId)
-      .first<UserRow>();
-    return { user: refreshed || existing, isNew: false };
+      .first<Record<string, unknown>>();
+    return {
+      user: normalizeUserRow(refreshedRaw || existingRaw),
+      isNew: false,
+    };
   }
 
   let validReferrer: number | null = null;
   if (params.referredBy && params.referredBy !== params.userId) {
     const refExists = await db
-      .prepare('SELECT user_id FROM users WHERE user_id = ? AND is_banned = 0')
+      .prepare('SELECT user_id FROM users WHERE user_id = ? AND COALESCE(is_banned, 0) = 0')
       .bind(params.referredBy)
       .first<{ user_id: number }>();
     if (refExists) validReferrer = refExists.user_id;
@@ -193,8 +693,8 @@ export async function ensureUser(
          user_id, username, first_name, referred_by,
          balance, total_earned, total_withdrawn, referral_count,
          channel_verified, device_verified, signup_credited, refer_credited,
-         is_banned, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, unixepoch(), unixepoch())`
+         is_banned, created_at, last_seen_at, updated_at
+       ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, unixepoch(), unixepoch(), unixepoch())`
     )
     .bind(
       params.userId,
@@ -204,19 +704,41 @@ export async function ensureUser(
     )
     .run();
 
-  const created = await db
+  const createdRaw = await db
     .prepare('SELECT * FROM users WHERE user_id = ?')
     .bind(params.userId)
-    .first<UserRow>();
+    .first<Record<string, unknown>>();
 
-  if (!created) {
+  if (!createdRaw) {
     throw new Error('Failed to upsert user record in D1');
   }
-  return { user: created, isNew: true };
+  return { user: normalizeUserRow(createdRaw), isNew: true };
 }
 
 export async function getUser(db: D1Database, userId: number): Promise<UserRow | null> {
-  return db.prepare('SELECT * FROM users WHERE user_id = ?').bind(userId).first<UserRow>();
+  await ensureSchema(db);
+  const raw = await db
+    .prepare('SELECT * FROM users WHERE user_id = ?')
+    .bind(userId)
+    .first<Record<string, unknown>>();
+  return raw ? normalizeUserRow(raw) : null;
+}
+
+export async function listUsersSafe(
+  db: D1Database,
+  limit: number,
+  offset: number
+): Promise<UserRow[]> {
+  await ensureSchema(db);
+  const rows = await db
+    .prepare(
+      `SELECT * FROM users
+       ORDER BY COALESCE(NULLIF(created_at, 0), NULLIF(last_seen_at, 0), user_id) DESC
+       LIMIT ? OFFSET ?`
+    )
+    .bind(limit, offset)
+    .all<Record<string, unknown>>();
+  return (rows.results || []).map(normalizeUserRow);
 }
 
 export async function setPendingAction(
@@ -224,8 +746,13 @@ export async function setPendingAction(
   userId: number,
   action: string | null
 ): Promise<void> {
+  await ensureSchema(db);
   await db
-    .prepare('UPDATE users SET pending_action = ?, updated_at = unixepoch() WHERE user_id = ?')
+    .prepare(
+      `UPDATE users
+       SET pending_action = ?, last_seen_at = unixepoch(), updated_at = unixepoch()
+       WHERE user_id = ?`
+    )
     .bind(action, userId)
     .run();
 }
@@ -234,8 +761,17 @@ export async function getActiveForceChannels(
   db: D1Database,
   env: Env
 ): Promise<ForceChannelRow[]> {
+  await ensureSchema(db, {
+    logsGroupId: getDefaultLogsGroupId(env),
+    ownerId: getOwnerId(env),
+  });
+
   const rows = await db
-    .prepare('SELECT * FROM force_channels WHERE is_active = 1 ORDER BY created_at ASC')
+    .prepare(
+      `SELECT * FROM force_channels
+       WHERE COALESCE(is_active, 1) = 1
+       ORDER BY COALESCE(created_at, 0) ASC`
+    )
     .all<ForceChannelRow>();
   const channels = rows.results || [];
   if (channels.length > 0) return channels;
@@ -255,10 +791,9 @@ export async function getActiveForceChannels(
 
 /**
  * Idempotent Verification Reward Engine:
- * Credits `signup_bonus` to the user and `refer_bonus` to the referrer ONLY AFTER
- * BOTH `channel_verified === 1` AND `device_verified === 1`.
- * Uses atomic conditional UPDATE with `signup_credited = 0` / `refer_credited = 0`
- * so concurrent webhook/mini-app callbacks can NEVER double-credit.
+ * Credits `signup_bonus` (synced with `welcome_bonus`) to the user and `refer_bonus`
+ * to the referrer ONLY AFTER BOTH `channel_verified === 1` AND `device_verified === 1`.
+ * Uses atomic conditional UPDATE with COALESCE guards so legacy NULLs never break locks.
  */
 export async function tryCreditVerificationRewards(
   db: D1Database,
@@ -299,15 +834,15 @@ export async function tryCreditVerificationRewards(
     const res = await db
       .prepare(
         `UPDATE users
-         SET balance = balance + ?,
-             total_earned = total_earned + ?,
+         SET balance = COALESCE(balance, 0) + ?,
+             total_earned = COALESCE(total_earned, 0) + ?,
              signup_credited = 1,
              updated_at = unixepoch()
          WHERE user_id = ?
-           AND is_banned = 0
-           AND channel_verified = 1
-           AND device_verified = 1
-           AND signup_credited = 0`
+           AND COALESCE(is_banned, 0) = 0
+           AND COALESCE(channel_verified, 0) = 1
+           AND COALESCE(device_verified, 0) = 1
+           AND COALESCE(signup_credited, 0) = 0`
       )
       .bind(settings.signup_bonus, settings.signup_bonus, userId)
       .run();
@@ -316,7 +851,10 @@ export async function tryCreditVerificationRewards(
     await db
       .prepare(
         `UPDATE users SET signup_credited = 1, updated_at = unixepoch()
-         WHERE user_id = ? AND channel_verified = 1 AND device_verified = 1 AND signup_credited = 0`
+         WHERE user_id = ?
+           AND COALESCE(channel_verified, 0) = 1
+           AND COALESCE(device_verified, 0) = 1
+           AND COALESCE(signup_credited, 0) = 0`
       )
       .bind(userId)
       .run();
@@ -329,10 +867,10 @@ export async function tryCreditVerificationRewards(
         `UPDATE users
          SET refer_credited = 1, updated_at = unixepoch()
          WHERE user_id = ?
-           AND is_banned = 0
-           AND channel_verified = 1
-           AND device_verified = 1
-           AND refer_credited = 0
+           AND COALESCE(is_banned, 0) = 0
+           AND COALESCE(channel_verified, 0) = 1
+           AND COALESCE(device_verified, 0) = 1
+           AND COALESCE(refer_credited, 0) = 0
            AND referred_by IS NOT NULL`
       )
       .bind(userId)
@@ -342,11 +880,11 @@ export async function tryCreditVerificationRewards(
       const creditRef = await db
         .prepare(
           `UPDATE users
-           SET balance = balance + ?,
-               total_earned = total_earned + ?,
-               referral_count = referral_count + 1,
+           SET balance = COALESCE(balance, 0) + ?,
+               total_earned = COALESCE(total_earned, 0) + ?,
+               referral_count = COALESCE(referral_count, 0) + 1,
                updated_at = unixepoch()
-           WHERE user_id = ? AND is_banned = 0`
+           WHERE user_id = ? AND COALESCE(is_banned, 0) = 0`
         )
         .bind(settings.refer_bonus, settings.refer_bonus, user.referred_by)
         .run();
@@ -381,6 +919,7 @@ export async function upsertDeviceAndVerifyUser(
   isCluster: boolean;
   isBannedDevice: boolean;
 }> {
+  await ensureSchema(db);
   const user = await getUser(db, params.userId);
   if (!user) {
     return {
@@ -406,7 +945,7 @@ export async function upsertDeviceAndVerifyUser(
     .bind(params.deviceHash)
     .first<DeviceRow>();
 
-  if (existingDevice && existingDevice.is_banned === 1) {
+  if (existingDevice && Number(existingDevice.is_banned) === 1) {
     return {
       ok: false,
       reason: 'This device has been flagged and blocked for multi-account abuse.',
@@ -473,6 +1012,7 @@ export async function upsertDeviceAndVerifyUser(
       `UPDATE users
        SET device_verified = 1,
            device_hash = ?,
+           last_seen_at = unixepoch(),
            updated_at = unixepoch()
        WHERE user_id = ?`
     )
@@ -494,12 +1034,15 @@ export async function createWithdrawalRequest(
   amount: number,
   upiId: string
 ): Promise<{ ok: boolean; withdrawalId?: number; error?: string }> {
+  await ensureSchema(db);
   const deduct = await db
     .prepare(
       `UPDATE users
-       SET balance = balance - ?,
+       SET balance = COALESCE(balance, 0) - ?,
            updated_at = unixepoch()
-       WHERE user_id = ? AND is_banned = 0 AND balance >= ?`
+       WHERE user_id = ?
+         AND COALESCE(is_banned, 0) = 0
+         AND COALESCE(balance, 0) >= ?`
     )
     .bind(amount, userId, amount)
     .run();
@@ -527,6 +1070,7 @@ export async function approveWithdrawal(
   withdrawalId: number,
   adminId: number
 ): Promise<{ ok: boolean; row?: WithdrawalRow }> {
+  await ensureSchema(db);
   const row = await db
     .prepare('SELECT * FROM withdrawals WHERE id = ?')
     .bind(withdrawalId)
@@ -548,7 +1092,7 @@ export async function approveWithdrawal(
   await db
     .prepare(
       `UPDATE users
-       SET total_withdrawn = total_withdrawn + ?, updated_at = unixepoch()
+       SET total_withdrawn = COALESCE(total_withdrawn, 0) + ?, updated_at = unixepoch()
        WHERE user_id = ?`
     )
     .bind(row.amount, row.user_id)
@@ -562,6 +1106,7 @@ export async function rejectWithdrawalAndRefund(
   withdrawalId: number,
   adminId: number
 ): Promise<{ ok: boolean; row?: WithdrawalRow }> {
+  await ensureSchema(db);
   const row = await db
     .prepare('SELECT * FROM withdrawals WHERE id = ?')
     .bind(withdrawalId)
@@ -583,7 +1128,7 @@ export async function rejectWithdrawalAndRefund(
   await db
     .prepare(
       `UPDATE users
-       SET balance = balance + ?, updated_at = unixepoch()
+       SET balance = COALESCE(balance, 0) + ?, updated_at = unixepoch()
        WHERE user_id = ?`
     )
     .bind(row.amount, row.user_id)
@@ -592,20 +1137,40 @@ export async function rejectWithdrawalAndRefund(
   return { ok: true, row: { ...row, status: 'rejected', processed_by: adminId } };
 }
 
+export async function getActiveGiftCodesSafe(
+  db: D1Database,
+  limit = 10
+): Promise<GiftCodeRow[]> {
+  await ensureSchema(db);
+  const rows = await db
+    .prepare(
+      `SELECT * FROM gift_codes
+       WHERE COALESCE(is_active, 1) = 1
+       ORDER BY COALESCE(NULLIF(created_at, 0), 0) DESC
+       LIMIT ?`
+    )
+    .bind(limit)
+    .all<Record<string, unknown>>();
+  return (rows.results || []).map(normalizeGiftCodeRow);
+}
+
 export async function redeemGiftCode(
   db: D1Database,
   userId: number,
   rawCode: string
 ): Promise<{ ok: boolean; amount?: number; error?: string }> {
+  await ensureSchema(db);
   const code = rawCode.trim().toUpperCase();
   if (!code) return { ok: false, error: 'Invalid gift code format.' };
 
-  const gift = await db
-    .prepare('SELECT * FROM gift_codes WHERE code = ? AND is_active = 1')
+  const rawGift = await db
+    .prepare('SELECT * FROM gift_codes WHERE code = ? AND COALESCE(is_active, 1) = 1')
     .bind(code)
-    .first<GiftCodeRow>();
+    .first<Record<string, unknown>>();
 
-  if (!gift) return { ok: false, error: 'Gift code invalid or disabled.' };
+  if (!rawGift) return { ok: false, error: 'Gift code invalid or disabled.' };
+  const gift = normalizeGiftCodeRow(rawGift);
+
   if (gift.used_count >= gift.max_uses) {
     return { ok: false, error: 'Gift code usage limit reached.' };
   }
@@ -620,8 +1185,10 @@ export async function redeemGiftCode(
   const bumpUse = await db
     .prepare(
       `UPDATE gift_codes
-       SET used_count = used_count + 1
-       WHERE code = ? AND is_active = 1 AND used_count < max_uses`
+       SET used_count = COALESCE(used_count, 0) + 1
+       WHERE code = ?
+         AND COALESCE(is_active, 1) = 1
+         AND COALESCE(used_count, 0) < COALESCE(NULLIF(max_uses, 0), 1)`
     )
     .bind(code)
     .run();
@@ -641,7 +1208,9 @@ export async function redeemGiftCode(
   await db
     .prepare(
       `UPDATE users
-       SET balance = balance + ?, total_earned = total_earned + ?, updated_at = unixepoch()
+       SET balance = COALESCE(balance, 0) + ?,
+           total_earned = COALESCE(total_earned, 0) + ?,
+           updated_at = unixepoch()
        WHERE user_id = ?`
     )
     .bind(gift.amount, gift.amount, userId)
@@ -653,6 +1222,7 @@ export async function redeemGiftCode(
 export async function getActiveBroadcastJob(
   db: D1Database
 ): Promise<BroadcastJobRow | null> {
+  await ensureSchema(db);
   return db
     .prepare(
       `SELECT * FROM broadcast_jobs
@@ -665,6 +1235,7 @@ export async function getActiveBroadcastJob(
 export async function getLatestBroadcastJob(
   db: D1Database
 ): Promise<BroadcastJobRow | null> {
+  await ensureSchema(db);
   return db
     .prepare('SELECT * FROM broadcast_jobs ORDER BY id DESC LIMIT 1')
     .first<BroadcastJobRow>();

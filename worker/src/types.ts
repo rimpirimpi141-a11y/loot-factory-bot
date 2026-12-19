@@ -94,10 +94,13 @@ export interface TelegramUpdate {
 }
 
 export interface BotSettings {
+  welcome_bonus: number;
   signup_bonus: number;
   refer_bonus: number;
   min_withdraw: number;
   daily_bonus: number;
+  maintenance: boolean;
+  verify_required: boolean;
   logs_enabled: boolean;
   logs_channel_id: string;
   strict_force_join: boolean;
@@ -122,6 +125,7 @@ export interface UserRow {
   pending_action: string | null;
   last_bonus_at: number;
   created_at: number;
+  last_seen_at: number;
   updated_at: number;
 }
 

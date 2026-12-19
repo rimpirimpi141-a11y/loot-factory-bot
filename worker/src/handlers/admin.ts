@@ -1,11 +1,15 @@
 import {
   approveWithdrawal,
+  ensureSchema,
   getActiveBroadcastJob,
+  getActiveGiftCodesSafe,
+  getDefaultLogsGroupId,
   getLatestBroadcastJob,
   getOwnerId,
   getSettings,
   getUser,
   isAdmin,
+  listUsersSafe,
   rejectWithdrawalAndRefund,
   setPendingAction,
   updateSetting,
@@ -22,7 +26,6 @@ import {
   DeviceRow,
   Env,
   ForceChannelRow,
-  GiftCodeRow,
   StyledInlineKeyboardButton,
   TelegramCallbackQuery,
   TelegramMessage,
@@ -566,12 +569,7 @@ export async function handleAdminCallback(
     const page = Math.max(0, Number(data.split(':')[2] || 0));
     await answerCallbackQuery(env.BOT_TOKEN, cb.id);
     const limit = 5;
-    const rows = await env.DB.prepare(
-      'SELECT * FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?'
-    )
-      .bind(limit, page * limit)
-      .all<UserRow>();
-    const users = rows.results || [];
+    const users = await listUsersSafe(env.DB, limit, page * limit);
 
     const lines = users.map(
       (u) =>
@@ -833,8 +831,39 @@ export async function handleAdminCallback(
         { text: '💰 Financial', callback_data: 'adm:stats_fin', style: 'success' },
         { text: '🛡️ Verification', callback_data: 'adm:stats_ver', style: 'primary' },
       ],
-      [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
+      [
+        { text: '🩺 Recheck D1 Schema', callback_data: 'adm:schema_recheck', style: 'success' },
+        { text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' },
+      ],
     ]);
+    return true;
+  }
+
+  // Optional Admin D1 Schema Recheck (forces PRAGMA inspection + backfill + seed)
+  if (data === 'adm:schema_recheck') {
+    const report = await ensureSchema(env.DB, {
+      force: true,
+      logsGroupId: getDefaultLogsGroupId(env),
+      ownerId: getOwnerId(env),
+    });
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'D1 schema verified & healed!');
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `🩺 <b>𝐃𝟏 𝐒𝐜𝐡𝐞𝐦𝐚 𝐑𝐞𝐜𝐡𝐞𝐜𝐤 𝐂𝐨𝐦𝐩𝐥𝐞𝐭𝐞</b>\n\n` +
+        `<blockquote>` +
+        `⚙️ <b>Settings Mode:</b> <code>${report.settingsMode}</code>\n` +
+        `➕ <b>Added Columns:</b> ${report.addedColumns.length > 0 ? `<code>${escapeHtml(report.addedColumns.join(', '))}</code>` : 'None (already healthy)'}\n` +
+        `🔄 <b>Backfilled:</b> ${report.backfilled.length > 0 ? `<code>${escapeHtml(report.backfilled.join(', '))}</code>` : 'None needed'}` +
+        `</blockquote>`,
+      [
+        [
+          { text: '📊 Back to Stats', callback_data: 'adm:stats', style: 'primary' },
+          { text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' },
+        ],
+      ]
+    );
     return true;
   }
 
@@ -1071,10 +1100,8 @@ export async function handleAdminCallback(
   // 10. Gift Codes
   if (data === 'adm:gifts') {
     await answerCallbackQuery(env.BOT_TOKEN, cb.id);
-    const rows = await env.DB.prepare(
-      'SELECT * FROM gift_codes WHERE is_active = 1 ORDER BY created_at DESC LIMIT 10'
-    ).all<GiftCodeRow>();
-    const listText = (rows.results || [])
+    const activeGifts = await getActiveGiftCodesSafe(env.DB, 10);
+    const listText = activeGifts
       .map((g) => `• <code>${escapeHtml(g.code)}</code> — ₹${g.amount} (${g.used_count}/${g.max_uses})`)
       .join('\n');
 

@@ -1,5 +1,8 @@
--- Reference Non-Destructive Schema for Loot Factory D1 (`loot_factory_db`)
--- NOTE: Assumes tables may already exist in production. Never run DROP TABLE or destructive migrations.
+-- Loot Factory Cloudflare D1 Schema (`loot_factory_db`)
+-- Database ID: 523f7bbb-efb0-4de9-888b-9574d68bd468
+-- Binding: DB
+-- Safe & non-destructive: uses CREATE TABLE IF NOT EXISTS and INSERT OR IGNORE.
+-- Never run DROP TABLE against production data.
 
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
@@ -24,8 +27,9 @@ CREATE TABLE IF NOT EXISTS users (
   device_hash TEXT,
   is_banned INTEGER NOT NULL DEFAULT 0,
   pending_action TEXT,
-  last_bonus_at INTEGER DEFAULT 0,
+  last_bonus_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  last_seen_at INTEGER NOT NULL DEFAULT (unixepoch()),
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
@@ -98,19 +102,30 @@ CREATE TABLE IF NOT EXISTS broadcast_jobs (
   blocked_count INTEGER NOT NULL DEFAULT 0,
   deactivated_count INTEGER NOT NULL DEFAULT 0,
   failed_count INTEGER NOT NULL DEFAULT 0,
-  next_retry_at INTEGER DEFAULT 0,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
--- Safe seed defaults (INSERT OR IGNORE never overwrites existing production config)
+-- Helpful non-destructive indexes for broadcast cursor, clusters, and queues
+CREATE INDEX IF NOT EXISTS idx_users_banned_id ON users (is_banned, user_id);
+CREATE INDEX IF NOT EXISTS idx_users_device_hash ON users (device_hash);
+CREATE INDEX IF NOT EXISTS idx_withdrawals_status_id ON withdrawals (status, id);
+CREATE INDEX IF NOT EXISTS idx_devices_cluster ON devices (account_count, last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, id);
+
+-- Safe seed defaults (INSERT OR IGNORE never overwrites live production config)
 INSERT OR IGNORE INTO settings (key, value) VALUES
+  ('welcome_bonus', '5'),
   ('signup_bonus', '5'),
   ('refer_bonus', '5'),
   ('min_withdraw', '20'),
   ('daily_bonus', '1'),
+  ('maintenance', '0'),
+  ('verify_required', '1'),
   ('logs_enabled', '1'),
   ('logs_channel_id', '-5448192668'),
   ('strict_force_join', '1');
 
-INSERT OR IGNORE INTO admins (user_id, added_by, role) VALUES (8838351233, 8838351233, 'owner');
+INSERT OR IGNORE INTO admins (user_id, added_by, role)
+VALUES (8838351233, 8838351233, 'owner');

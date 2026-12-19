@@ -1,4 +1,4 @@
-import { getOwnerId, isAdmin } from './db';
+import { ensureSchema, getDefaultLogsGroupId, getOwnerId, isAdmin } from './db';
 import {
   handleAdminCallback,
   handleAdminTextInput,
@@ -26,12 +26,17 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
 
-    // 1. Health Endpoint (always handled by Worker)
+    // 1. Health Endpoint (always handled by Worker, triggers memoized schema check)
     if (request.method === 'GET' && pathname === '/health') {
+      const schema = await ensureSchema(env.DB, {
+        logsGroupId: getDefaultLogsGroupId(env),
+        ownerId: getOwnerId(env),
+      });
       return Response.json({
         ok: true,
         service: env.BOT_NAME || 'Loot Factory',
         ownerId: getOwnerId(env),
+        schemaReady: schema.ok,
         routes: ['/webhook', '/verify', '/api/verify-device', '/internal/broadcast-tick'],
       });
     }
@@ -43,6 +48,10 @@ export default {
 
     // 3. Server-side Device Verification & Cluster Tracking API
     if (request.method === 'POST' && pathname === '/api/verify-device') {
+      await ensureSchema(env.DB, {
+        logsGroupId: getDefaultLogsGroupId(env),
+        ownerId: getOwnerId(env),
+      });
       return handlePostVerifyDevice(request, env);
     }
 
@@ -53,6 +62,10 @@ export default {
       if (provided !== expected) {
         return new Response('Unauthorized', { status: 401 });
       }
+      await ensureSchema(env.DB, {
+        logsGroupId: getDefaultLogsGroupId(env),
+        ownerId: getOwnerId(env),
+      });
       const { jobId } = (await request.json()) as { jobId?: number };
       if (jobId) {
         ctx.waitUntil(processBroadcastTick(env, ctx, url.origin, Number(jobId)));
@@ -70,6 +83,11 @@ export default {
       }
 
       try {
+        await ensureSchema(env.DB, {
+          logsGroupId: getDefaultLogsGroupId(env),
+          ownerId: getOwnerId(env),
+        });
+
         const update = (await request.json()) as TelegramUpdate;
 
         if (update.message) {
@@ -137,6 +155,10 @@ export default {
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
+    await ensureSchema(env.DB, {
+      logsGroupId: getDefaultLogsGroupId(env),
+      ownerId: getOwnerId(env),
+    });
     const fallbackOrigin = env.VERIFY_APP_URL
       ? new URL(env.VERIFY_APP_URL).origin
       : 'https://loot-factory-bot.workers.dev';
