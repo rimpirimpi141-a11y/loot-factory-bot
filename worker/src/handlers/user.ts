@@ -115,16 +115,25 @@ export async function handleStartCommand(
     return;
   }
 
-  // 3-frame emoji-only pacing via sendMessage + 2 editMessageText calls (NO % bars)
-  const anim = await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚙️');
+  // 3-frame mast emoji-only animation (NO % bars) with graceful rate-limit fallback
+  const anim = await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚡🛰️🔒');
   if (anim.ok && anim.result?.message_id) {
     const animMsgId = anim.result.message_id;
-    await sleep(360);
-    await editMessageText(env.BOT_TOKEN, msg.chat.id, animMsgId, '⚙️ ⚡');
-    await sleep(360);
-    await editMessageText(env.BOT_TOKEN, msg.chat.id, animMsgId, '🏭 💸 🔥');
-    await sleep(280);
-    await deleteMessage(env.BOT_TOKEN, msg.chat.id, animMsgId);
+    try {
+      await sleep(420);
+      const step2 = await editMessageText(env.BOT_TOKEN, msg.chat.id, animMsgId, '🛡️✨💎');
+      if (step2.ok) {
+        await sleep(420);
+        await editMessageText(env.BOT_TOKEN, msg.chat.id, animMsgId, '🚀🎁🔥');
+        await sleep(320);
+      } else if (step2.error_code === 429) {
+        // Respect rate limits gracefully without stalling /start delivery
+        await sleep(200);
+      }
+      await deleteMessage(env.BOT_TOKEN, msg.chat.id, animMsgId);
+    } catch {
+      // Non-fatal: always continue to welcome card
+    }
   }
 
   const sync = await syncChannelVerification(env, user);

@@ -256,8 +256,8 @@ export function buildAdminMainInlineKeyboard(): {
       ],
       [
         {
-          text: '11. Back to User Menu',
-          callback_data: 'adm:exit_to_user',
+          text: '✖ Close Panel',
+          callback_data: 'adm:close',
           style: 'primary',
         },
       ],

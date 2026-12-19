@@ -10,11 +10,19 @@ import {
   resumeAnyRunningBroadcast,
 } from './handlers/broadcast';
 import {
+  handleChatMemberUpdate,
+  handleMyChatMemberUpdate,
+} from './handlers/chatMember';
+import {
   handleStartCommand,
   handleUserCallback,
   handleUserTextAction,
 } from './handlers/user';
-import { handleGetVerify, handlePostVerifyDevice } from './handlers/verify';
+import {
+  handleGetVerify,
+  handlePostVerifyDevice,
+  handlePostVerifyStatus,
+} from './handlers/verify';
 import { Env, TelegramUpdate } from './types';
 
 export default {
@@ -37,7 +45,13 @@ export default {
         service: env.BOT_NAME || 'Loot Factory',
         ownerId: getOwnerId(env),
         schemaReady: schema.ok,
-        routes: ['/webhook', '/verify', '/api/verify-device', '/internal/broadcast-tick'],
+        routes: [
+          '/webhook',
+          '/verify',
+          '/api/verify-status',
+          '/api/verify-device',
+          '/internal/broadcast-tick',
+        ],
       });
     }
 
@@ -46,7 +60,16 @@ export default {
       return handleGetVerify(request);
     }
 
-    // 3. Server-side Device Verification & Cluster Tracking API
+    // 3. Authenticated Mini App Verification Status Check
+    if (request.method === 'POST' && pathname === '/api/verify-status') {
+      await ensureSchema(env.DB, {
+        logsGroupId: getDefaultLogsGroupId(env),
+        ownerId: getOwnerId(env),
+      });
+      return handlePostVerifyStatus(request, env);
+    }
+
+    // 4. Server-side Device Verification & Strict Cluster Tracking API
     if (request.method === 'POST' && pathname === '/api/verify-device') {
       await ensureSchema(env.DB, {
         logsGroupId: getDefaultLogsGroupId(env),
@@ -55,7 +78,7 @@ export default {
       return handlePostVerifyDevice(request, env);
     }
 
-    // 4. Internal Self-Chaining Broadcast Cursor Tick
+    // 5. Internal Self-Chaining Broadcast Cursor Tick
     if (request.method === 'POST' && pathname === '/internal/broadcast-tick') {
       const provided = request.headers.get('X-Broadcast-Secret') || '';
       const expected = await computeInternalSecret(env.BOT_TOKEN);
@@ -73,7 +96,7 @@ export default {
       return Response.json({ ok: true });
     }
 
-    // 5. Telegram Bot Webhook Endpoint
+    // 6. Telegram Bot Webhook Endpoint (message, callback_query, my_chat_member, chat_member)
     if (request.method === 'POST' && pathname === '/webhook') {
       if (env.WEBHOOK_SECRET) {
         const headerSecret = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
@@ -90,9 +113,13 @@ export default {
 
         const update = (await request.json()) as TelegramUpdate;
 
-        if (update.message) {
+        if (update.my_chat_member) {
+          await handleMyChatMemberUpdate(env, update.my_chat_member);
+        } else if (update.chat_member) {
+          await handleChatMemberUpdate(env, update.chat_member);
+        } else if (update.message) {
           const msg = update.message;
-          if (msg.chat.type === 'private') {
+          if (msg.chat?.type === 'private') {
             const text = (msg.text || '').trim();
 
             if (text.startsWith('/start')) {
@@ -128,7 +155,7 @@ export default {
       }
     }
 
-    // 6. Serve static Vite Mini App assets (e.g. /, /assets/*) when ASSETS binding is present
+    // 7. Serve static Vite Mini App assets (e.g. /, /assets/*) when ASSETS binding is present
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }
@@ -138,7 +165,7 @@ export default {
         ok: true,
         service: env.BOT_NAME || 'Loot Factory',
         ownerId: getOwnerId(env),
-        routes: ['/webhook', '/verify', '/api/verify-device'],
+        routes: ['/webhook', '/verify', '/api/verify-status', '/api/verify-device'],
       });
     }
 

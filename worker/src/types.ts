@@ -87,11 +87,36 @@ export interface TelegramCallbackQuery {
   data?: string;
 }
 
+export interface TelegramChatMember {
+  status: 'creator' | 'administrator' | 'member' | 'restricted' | 'left' | 'kicked';
+  user?: TelegramUser;
+  can_post_messages?: boolean;
+  can_edit_messages?: boolean;
+  can_delete_messages?: boolean;
+  can_manage_chat?: boolean;
+}
+
+export interface TelegramChatMemberUpdated {
+  chat: TelegramChat;
+  from?: TelegramUser;
+  date: number;
+  old_chat_member?: TelegramChatMember;
+  new_chat_member?: TelegramChatMember;
+}
+
 export interface TelegramUpdate {
   update_id: number;
   message?: TelegramMessage;
   callback_query?: TelegramCallbackQuery;
+  my_chat_member?: TelegramChatMemberUpdated;
+  chat_member?: TelegramChatMemberUpdated;
 }
+
+export type DeviceVerifyStatus =
+  | 'verified'
+  | 'flagged_clone'
+  | 'banned_device'
+  | 'invalid_init_data';
 
 export interface BotSettings {
   welcome_bonus: number;
@@ -101,6 +126,7 @@ export interface BotSettings {
   daily_bonus: number;
   maintenance: boolean;
   verify_required: boolean;
+  strict_device_mode: boolean;
   logs_enabled: boolean;
   logs_channel_id: string;
   strict_force_join: boolean;

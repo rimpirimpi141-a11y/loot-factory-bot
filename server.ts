@@ -22,8 +22,22 @@ interface SimDevice {
 const simDevices = new Map<string, SimDevice>();
 const simVerifiedUsers = new Map<
   number,
-  { device_hash: string; channel_verified: boolean; device_verified: boolean; balance: number }
+  { device_hash: string | null; channel_verified: boolean; device_verified: boolean; balance: number }
 >();
+
+function detectEmulatorSignals(signals: Record<string, unknown>): string[] {
+  const reasons: string[] = [];
+  if (signals.webdriver === true) reasons.push('webdriver_detected');
+  const ua = String(signals.userAgent || '').toLowerCase();
+  if (/headlesschrome|phantomjs|puppeteer|selenium|bluestacks|noxplayer|ldplayer|memu/.test(ua)) {
+    reasons.push('emulator_ua');
+  }
+  const renderer = String(signals.webglRenderer || '').toLowerCase();
+  if (/swiftshader|llvmpipe|software rasterizer|bluestacks/.test(renderer)) {
+    reasons.push('software_webgl');
+  }
+  return reasons;
+}
 
 function verifyTelegramInitDataNode(
   initData: string,
@@ -63,13 +77,60 @@ function verifyTelegramInitDataNode(
   }
 }
 
+function resolveAuthenticatedUid(
+  rawInitData: string,
+  fallbackUid?: number | string
+): { ok: boolean; statusCode?: number; error?: string; uid?: number } {
+  if (!rawInitData) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Open inside Loot Factory Telegram Mini App.',
+    };
+  }
+
+  const botToken = (process.env.BOT_TOKEN || '').trim();
+  if (botToken) {
+    const check = verifyTelegramInitDataNode(rawInitData, botToken);
+    if (!check.valid || !check.userId) {
+      return {
+        ok: false,
+        statusCode: 401,
+        error: 'Invalid or expired Telegram WebApp signature.',
+      };
+    }
+    return { ok: true, uid: check.userId };
+  }
+
+  // Fallback parsing only when BOT_TOKEN isn't injected in local preview sandbox
+  try {
+    const params = new URLSearchParams(rawInitData);
+    const userRaw = params.get('user');
+    if (userRaw) {
+      const parsed = JSON.parse(userRaw) as { id?: number };
+      if (parsed?.id && Number.isFinite(Number(parsed.id))) {
+        return { ok: true, uid: Number(parsed.id) };
+      }
+    }
+  } catch {
+    // Fall through to explicit fallbackUid check
+  }
+
+  const numericFallback = Number(fallbackUid);
+  if (Number.isFinite(numericFallback) && numericFallback > 0) {
+    return { ok: true, uid: numericFallback };
+  }
+
+  return { ok: false, statusCode: 401, error: 'Invalid Telegram WebApp context.' };
+}
+
 async function startServer() {
   const app = express();
   const port = 3000;
 
   app.use(express.json({ limit: '1mb' }));
 
-  // Serve standalone Worker Device Verification Mini App at GET /verify
+  // Serve standalone Worker Device Shield Mini App at GET /verify
   app.get('/verify', (req, res) => {
     const uid = String(req.query.uid || '');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -77,7 +138,34 @@ async function startServer() {
     res.send(renderVerifyAppHtml(uid));
   });
 
-  // Strict Telegram Mini App gate on POST /api/verify-device
+  // Live status endpoint matching Worker POST /api/verify-status
+  app.post('/api/verify-status', (req, res) => {
+    const { initData } = req.body as { initData?: string };
+    const rawInitData = typeof initData === 'string' ? initData.trim() : '';
+    const auth = resolveAuthenticatedUid(rawInitData);
+    if (!auth.ok || !auth.uid) {
+      res.status(auth.statusCode || 403).json({
+        ok: false,
+        status: 'invalid_init_data',
+        error: auth.error || 'Open inside Loot Factory Telegram Mini App.',
+      });
+      return;
+    }
+
+    const user = simVerifiedUsers.get(auth.uid);
+    res.json({
+      ok: true,
+      uid: auth.uid,
+      channel_verified: Boolean(user?.channel_verified),
+      device_verified: Boolean(user?.device_verified),
+      device_hash: user?.device_hash || null,
+      signup_bonus: 5,
+      refer_bonus: 3,
+      strict_device_mode: true,
+    });
+  });
+
+  // Strict Telegram Mini App gate matching Worker POST /api/verify-device
   app.post('/api/verify-device', (req, res) => {
     const { uid, initData, device_hash, signals } = req.body as {
       uid?: number | string;
@@ -87,67 +175,98 @@ async function startServer() {
     };
 
     const rawInitData = typeof initData === 'string' ? initData.trim() : '';
-    if (!rawInitData) {
-      res.status(403).json({
+    const auth = resolveAuthenticatedUid(rawInitData, uid);
+    if (!auth.ok || !auth.uid) {
+      res.status(auth.statusCode || 403).json({
         ok: false,
-        error: 'Open inside Loot Factory Telegram Mini App.',
+        status: 'invalid_init_data',
+        error: auth.error || 'Open inside Loot Factory Telegram Mini App.',
       });
       return;
     }
 
-    let resolvedUid = Number(uid);
-    const botToken = (process.env.BOT_TOKEN || '').trim();
-    if (botToken) {
-      const check = verifyTelegramInitDataNode(rawInitData, botToken);
-      if (!check.valid || !check.userId) {
-        res.status(401).json({
-          ok: false,
-          error: 'Invalid or expired Telegram WebApp signature.',
-        });
-        return;
-      }
-      resolvedUid = check.userId;
+    const resolvedUid = auth.uid;
+    const hash = String(device_hash || '').trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(hash)) {
+      res.status(400).json({
+        ok: false,
+        status: 'invalid_init_data',
+        error: 'Invalid SHA-256 device_hash signature.',
+      });
+      return;
     }
 
-    const hash = String(device_hash || '').trim().toLowerCase();
-    if (!Number.isFinite(resolvedUid) || resolvedUid <= 0) {
-      res.status(400).json({ ok: false, error: 'Valid Telegram User ID is required.' });
-      return;
-    }
-    if (!/^[a-f0-9]{64}$/.test(hash)) {
-      res.status(400).json({ ok: false, error: 'Invalid SHA-256 device_hash.' });
-      return;
-    }
+    const safeSignals = signals && typeof signals === 'object' ? signals : {};
+    const emulatorReasons = detectEmulatorSignals(safeSignals);
+    const incomingToken =
+      typeof safeSignals.persistenceToken === 'string'
+        ? safeSignals.persistenceToken.trim()
+        : '';
 
     const existing = simDevices.get(hash);
     if (existing?.is_banned) {
       res.status(403).json({
         ok: false,
+        status: 'banned_device',
         isBannedDevice: true,
+        accountCount: existing.account_count,
+        channel_verified: Boolean(simVerifiedUsers.get(resolvedUid)?.channel_verified),
+        device_verified: false,
         error: 'This device has been flagged and blocked for multi-account abuse.',
       });
       return;
     }
 
+    // Cross-device persistence token clone check
+    let tokenMatchedClone = false;
+    if (incomingToken) {
+      for (const dev of simDevices.values()) {
+        const storedToken =
+          typeof dev.signals?.persistenceToken === 'string'
+            ? dev.signals.persistenceToken.trim()
+            : '';
+        if (storedToken && storedToken === incomingToken && !dev.linked_uids.includes(resolvedUid)) {
+          tokenMatchedClone = true;
+          break;
+        }
+      }
+    }
+
     const linkedUids = existing ? [...existing.linked_uids] : [];
     if (!linkedUids.includes(resolvedUid)) linkedUids.push(resolvedUid);
-
     const accountCount = linkedUids.length;
-    const isCluster = accountCount > 1;
+    const isCluster = accountCount > 1 || tokenMatchedClone;
 
     simDevices.set(hash, {
       device_hash: hash,
       first_uid: existing?.first_uid ?? resolvedUid,
       account_count: accountCount,
       linked_uids: linkedUids,
-      is_flagged: isCluster || Boolean(existing?.is_flagged),
+      is_flagged: isCluster || emulatorReasons.length > 0 || Boolean(existing?.is_flagged),
       is_banned: Boolean(existing?.is_banned),
-      signals: signals || {},
+      signals: safeSignals,
       last_seen_at: Math.floor(Date.now() / 1000),
     });
 
+    if (isCluster || emulatorReasons.length > 0) {
+      res.status(403).json({
+        ok: false,
+        status: 'flagged_clone',
+        accountCount,
+        isCluster,
+        emulatorReasons,
+        channel_verified: Boolean(simVerifiedUsers.get(resolvedUid)?.channel_verified),
+        device_verified: false,
+        error:
+          emulatorReasons.length > 0
+            ? 'Automated or emulated browser environment detected by Device Shield.'
+            : 'Duplicate device or cloned session detected. Only 1 account per real device is allowed.',
+      });
+      return;
+    }
+
     const prevUser = simVerifiedUsers.get(resolvedUid);
-    const alreadyCredited = prevUser?.device_verified;
+    const alreadyCredited = Boolean(prevUser?.device_verified);
     simVerifiedUsers.set(resolvedUid, {
       device_hash: hash,
       channel_verified: true,
@@ -157,15 +276,18 @@ async function startServer() {
 
     res.json({
       ok: true,
+      status: 'verified',
       uid: resolvedUid,
       device_hash: hash,
       accountCount,
-      isCluster,
+      isCluster: false,
+      channel_verified: true,
+      device_verified: true,
       signupCreditedNow: !alreadyCredited,
       signupAmount: !alreadyCredited ? 5 : 0,
       message: !alreadyCredited
-        ? 'Device verified & ₹5 Signup Bonus unlocked.'
-        : 'Device verified successfully.',
+        ? 'Device Shield verified & ₹5 Signup Bonus credited!'
+        : 'Device Shield verified successfully.',
     });
   });
 

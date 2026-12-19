@@ -2,10 +2,12 @@ import {
   approveWithdrawal,
   ensureSchema,
   getActiveBroadcastJob,
+  getActiveForceChannels,
   getActiveGiftCodesSafe,
   getDefaultLogsGroupId,
   getLatestBroadcastJob,
   getOwnerId,
+  getRawSetting,
   getSettings,
   getUser,
   isAdmin,
@@ -16,6 +18,7 @@ import {
 } from '../db';
 import {
   answerCallbackQuery,
+  deleteMessage,
   editMessageText,
   escapeHtml,
   maskUpi,
@@ -32,7 +35,7 @@ import {
   UserRow,
   WithdrawalRow,
 } from '../types';
-import { buildAdminMainInlineKeyboard, buildUserReplyKeyboard } from '../ui';
+import { buildAdminMainInlineKeyboard } from '../ui';
 import { createBroadcastJob, processBroadcastTick } from './broadcast';
 
 function adminMainText(): string {
@@ -395,7 +398,15 @@ async function sendUserDetailCard(
         style: u.is_banned ? 'success' : 'danger',
       },
     ],
-    [{ text: '⬅️ Back to User List', callback_data: 'adm:users:0', style: 'primary' }],
+    [
+      {
+        text: '🔄 Reset Device Sync',
+        callback_data: `adm:u_reset_dev:${u.user_id}`,
+        style: 'danger',
+      },
+      { text: '« Back', callback_data: 'adm:users:0', style: 'primary' },
+    ],
+    [{ text: '✖ Close', callback_data: 'adm:close', style: 'primary' }],
   ]);
 }
 
@@ -424,15 +435,20 @@ export async function handleAdminCallback(
     return true;
   }
 
-  // 11. Back to User Menu
-  if (data === 'adm:exit_to_user') {
-    await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Restored User Menu');
-    await sendMessage(
-      env.BOT_TOKEN,
-      chatId,
-      '✅ <b>User Keyboard Restored</b> — Neeche se apna menu use karo.',
-      { reply_markup: buildUserReplyKeyboard(userId, getOwnerId(env)) }
-    );
+  // Strictly Inline Close (NEVER overwrites or hijacks the user's bottom reply keyboard)
+  if (data === 'adm:close' || data === 'adm:exit_to_user') {
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Panel closed');
+    if (msgId) {
+      const del = await deleteMessage(env.BOT_TOKEN, chatId, msgId);
+      if (!del.ok) {
+        await editMessageText(
+          env.BOT_TOKEN,
+          chatId,
+          msgId,
+          '<i>Admin panel closed. Send /admin anytime to reopen.</i>'
+        );
+      }
+    }
     return true;
   }
 
@@ -644,6 +660,23 @@ export async function handleAdminCallback(
       cb.id,
       nextBan ? 'User Banned' : 'User Unbanned'
     );
+    const updated = await getUser(env.DB, targetUid);
+    if (updated) await sendUserDetailCard(env, chatId, msgId, updated);
+    return true;
+  }
+
+  if (data.startsWith('adm:u_reset_dev:')) {
+    const targetUid = Number(data.split(':')[2]);
+    await env.DB.prepare(
+      `UPDATE users
+       SET device_verified = 0,
+           device_hash = NULL,
+           updated_at = unixepoch()
+       WHERE user_id = ?`
+    )
+      .bind(targetUid)
+      .run();
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Device sync reset!');
     const updated = await getUser(env.DB, targetUid);
     if (updated) await sendUserDetailCard(env, chatId, msgId, updated);
     return true;
@@ -951,15 +984,25 @@ export async function handleAdminCallback(
     }
 
     const settings = await getSettings(env.DB, env);
+    const logsBotRole = (await getRawSetting(env.DB, 'logs_bot_status')) || 'unknown';
+    const channels = await getActiveForceChannels(env.DB, env);
+    const chStatuses: string[] = [];
+    for (const ch of channels.slice(0, 4)) {
+      const role = (await getRawSetting(env.DB, `fc_status:${ch.channel_id}`)) || 'unchecked';
+      chStatuses.push(`• <code>${escapeHtml(ch.channel_id)}</code>: <b>${escapeHtml(role)}</b>`);
+    }
+
     await renderScreen(
       env,
       chatId,
       msgId,
       `📜 <b>𝐋𝐨𝐠𝐬 𝐌𝐚𝐧𝐚𝐠𝐞𝐦𝐞𝐧𝐭</b>\n\n` +
         `<blockquote>` +
-        `📡 <b>Status:</b> ${settings.logs_enabled ? '🟢 Active' : '⏸️ Paused'}\n` +
-        `💬 <b>Target Group ID:</b> <code>${escapeHtml(settings.logs_channel_id)}</code>` +
-        `</blockquote>`,
+        `📡 <b>Logging:</b> ${settings.logs_enabled ? '🟢 Active' : '⏸️ Paused'}\n` +
+        `💬 <b>Target Group ID:</b> <code>${escapeHtml(settings.logs_channel_id)}</code>\n` +
+        `🤖 <b>Logs Bot Role:</b> <b>${escapeHtml(logsBotRole)}</b>` +
+        `</blockquote>` +
+        (chStatuses.length > 0 ? `\n\n<b>Force Channel Bot Status:</b>\n${chStatuses.join('\n')}` : ''),
       [
         [
           { text: '🧪 Test Logging', callback_data: 'adm:logs_test', style: 'primary' },
@@ -967,7 +1010,10 @@ export async function handleAdminCallback(
           { text: '▶️ Resume', callback_data: 'adm:logs_resume', style: 'success' },
         ],
         [{ text: '🆔 Set Channel ID', callback_data: 'adm:logs_set_id', style: 'primary' }],
-        [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
+        [
+          { text: '« Back', callback_data: 'adm:main', style: 'primary' },
+          { text: '✖ Close', callback_data: 'adm:close', style: 'primary' },
+        ],
       ]
     );
     return true;
@@ -1023,12 +1069,29 @@ export async function handleAdminCallback(
     return true;
   }
 
-  // 9. Device Clusters
-  if (data.startsWith('adm:clusters:')) {
-    const offset = Math.max(0, Number(data.split(':')[2] || 0));
-    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+  // 9. Device Clusters & Strict Device Shield Controls
+  if (data.startsWith('adm:clusters:') || data === 'adm:dev_toggle_strict') {
+    if (data === 'adm:dev_toggle_strict') {
+      const current = await getSettings(env.DB, env);
+      await updateSetting(env.DB, 'strict_device_mode', !current.strict_device_mode);
+      await answerCallbackQuery(
+        env.BOT_TOKEN,
+        cb.id,
+        `Strict Device Mode: ${!current.strict_device_mode ? 'ON' : 'OFF'}`
+      );
+    } else {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    }
+
+    const offset = data.startsWith('adm:clusters:')
+      ? Math.max(0, Number(data.split(':')[2] || 0))
+      : 0;
+    const settings = await getSettings(env.DB, env);
     const rows = await env.DB.prepare(
-      `SELECT * FROM devices WHERE account_count > 1 ORDER BY account_count DESC, last_seen_at DESC LIMIT 5 OFFSET ?`
+      `SELECT * FROM devices
+       WHERE account_count > 1 OR is_flagged = 1 OR is_banned = 1
+       ORDER BY is_banned DESC, account_count DESC, last_seen_at DESC
+       LIMIT 5 OFFSET ?`
     )
       .bind(offset * 5)
       .all<DeviceRow>();
@@ -1040,31 +1103,50 @@ export async function handleAdminCallback(
       )
       .join('\n\n');
 
-    const kb: StyledInlineKeyboardButton[][] = clusters.map((d) => [
-      {
-        text: `${d.is_banned ? 'Unban' : 'Ban/Flag'} ${d.device_hash.slice(0, 8)} (${d.account_count} acc)`,
-        callback_data: `adm:dev_toggle:${d.device_hash.slice(0, 16)}`,
-        style: d.is_banned ? 'success' : 'danger',
-      },
-    ]);
+    const kb: StyledInlineKeyboardButton[][] = [
+      [
+        {
+          text: `🛡️ Strict Shield: ${settings.strict_device_mode ? 'ON' : 'OFF'}`,
+          callback_data: 'adm:dev_toggle_strict',
+          style: settings.strict_device_mode ? 'success' : 'danger',
+        },
+      ],
+      ...clusters.map((d) => [
+        {
+          text: `${d.is_banned ? 'Unban' : 'Ban'} ${d.device_hash.slice(0, 8)} (${d.account_count} acc)`,
+          callback_data: `adm:dev_toggle:${d.device_hash.slice(0, 16)}:${offset}`,
+          style: (d.is_banned ? 'success' : 'danger') as 'success' | 'danger',
+        },
+      ]),
+    ];
+
+    const nav: StyledInlineKeyboardButton[] = [];
+    if (offset > 0) nav.push({ text: '◀️ Prev', callback_data: `adm:clusters:${offset - 1}`, style: 'primary' });
+    if (clusters.length === 5) nav.push({ text: 'Next ▶️', callback_data: `adm:clusters:${offset + 1}`, style: 'primary' });
+    if (nav.length > 0) kb.push(nav);
+
     kb.push([
       { text: '🔄 Reset Device Link', callback_data: 'adm:dev_reset_ask', style: 'primary' },
-      { text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' },
+      { text: '« Back', callback_data: 'adm:main', style: 'primary' },
     ]);
+    kb.push([{ text: '✖ Close', callback_data: 'adm:close', style: 'primary' }]);
 
     await renderScreen(
       env,
       chatId,
       msgId,
-      `🛡️ <b>𝐃𝐞𝐯𝐢𝐜𝐞 𝐂𝐥𝐮𝐬𝐭𝐞𝐫𝐬 (&gt;1 Account)</b>\n\n` +
-        (textLines || '<i>No multi-account clusters detected yet.</i>'),
+      `🛡️ <b>𝐃𝐞𝐯𝐢𝐜𝐞 𝐒𝐡𝐢𝐞𝐥𝐝 &amp; 𝐂𝐥𝐮𝐬𝐭𝐞𝐫𝐬</b>\n\n` +
+        `<blockquote>⚙️ <b>Strict Clone Block:</b> <b>${settings.strict_device_mode ? 'ON (Blocking duplicates/emulators)' : 'OFF (Flag only)'}</b></blockquote>\n\n` +
+        (textLines || '<i>No flagged or multi-account clusters detected yet.</i>'),
       kb
     );
     return true;
   }
 
   if (data.startsWith('adm:dev_toggle:')) {
-    const prefix = data.split(':')[2];
+    const parts = data.split(':');
+    const prefix = parts[2];
+    const returnOffset = Math.max(0, Number(parts[3] || 0));
     const dev = await env.DB.prepare('SELECT * FROM devices WHERE device_hash LIKE ? LIMIT 1')
       .bind(`${prefix}%`)
       .first<DeviceRow>();
@@ -1074,14 +1156,69 @@ export async function handleAdminCallback(
     }
     const nextBan = dev.is_banned ? 0 : 1;
     await env.DB.prepare(
-      'UPDATE devices SET is_banned = ?, is_flagged = 1 WHERE device_hash = ?'
+      'UPDATE devices SET is_banned = ?, is_flagged = 1, last_seen_at = unixepoch() WHERE device_hash = ?'
     )
       .bind(nextBan, dev.device_hash)
       .run();
+    if (nextBan === 1) {
+      await env.DB.prepare(
+        'UPDATE users SET device_verified = 0, updated_at = unixepoch() WHERE device_hash = ?'
+      )
+        .bind(dev.device_hash)
+        .run();
+    }
     await answerCallbackQuery(
       env.BOT_TOKEN,
       cb.id,
-      nextBan ? '🚫 Device Banned' : '✅ Device Unbanned'
+      nextBan ? '🚫 Device Banned & Unverified' : '✅ Device Unbanned'
+    );
+
+    // Refresh inline cluster list cleanly via editMessageText
+    const settings = await getSettings(env.DB, env);
+    const rows = await env.DB.prepare(
+      `SELECT * FROM devices
+       WHERE account_count > 1 OR is_flagged = 1 OR is_banned = 1
+       ORDER BY is_banned DESC, account_count DESC, last_seen_at DESC
+       LIMIT 5 OFFSET ?`
+    )
+      .bind(returnOffset * 5)
+      .all<DeviceRow>();
+    const clusters = rows.results || [];
+    const textLines = clusters
+      .map(
+        (d) =>
+          `• <code>${d.device_hash.slice(0, 12)}...</code> | Accs: <b>${d.account_count}</b> | ${d.is_banned ? '🚫 BANNED' : d.is_flagged ? '⚠️ FLAGGED' : 'OK'}\n  UIDs: <code>${escapeHtml(d.linked_uids)}</code>`
+      )
+      .join('\n\n');
+
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `🛡️ <b>𝐃𝐞𝐯𝐢𝐜𝐞 𝐒𝐡𝐢𝐞𝐥𝐝 &amp; 𝐂𝐥𝐮𝐬𝐭𝐞𝐫𝐬</b>\n\n` +
+        `<blockquote>⚙️ <b>Strict Clone Block:</b> <b>${settings.strict_device_mode ? 'ON' : 'OFF'}</b></blockquote>\n\n` +
+        (textLines || '<i>No flagged or multi-account clusters detected yet.</i>'),
+      [
+        [
+          {
+            text: `🛡️ Strict Shield: ${settings.strict_device_mode ? 'ON' : 'OFF'}`,
+            callback_data: 'adm:dev_toggle_strict',
+            style: settings.strict_device_mode ? 'success' : 'danger',
+          },
+        ],
+        ...clusters.map((d) => [
+          {
+            text: `${d.is_banned ? 'Unban' : 'Ban'} ${d.device_hash.slice(0, 8)} (${d.account_count} acc)`,
+            callback_data: `adm:dev_toggle:${d.device_hash.slice(0, 16)}:${returnOffset}`,
+            style: (d.is_banned ? 'success' : 'danger') as 'success' | 'danger',
+          },
+        ]),
+        [
+          { text: '🔄 Reset Device Link', callback_data: 'adm:dev_reset_ask', style: 'primary' },
+          { text: '« Back', callback_data: 'adm:main', style: 'primary' },
+        ],
+        [{ text: '✖ Close', callback_data: 'adm:close', style: 'primary' }],
+      ]
     );
     return true;
   }
