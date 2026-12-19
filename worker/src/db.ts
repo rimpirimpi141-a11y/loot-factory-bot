@@ -1,6 +1,7 @@
 import {
   BotSettings,
   BroadcastJobRow,
+  DeviceMeta,
   DeviceRow,
   Env,
   ForceChannelRow,
@@ -138,14 +139,13 @@ async function runSchemaBootstrap(
     )`,
     `CREATE TABLE IF NOT EXISTS devices (
       device_hash TEXT PRIMARY KEY,
-      first_uid INTEGER NOT NULL,
+      first_user_id INTEGER,
       account_count INTEGER NOT NULL DEFAULT 1,
-      linked_uids TEXT NOT NULL DEFAULT '[]',
       is_flagged INTEGER NOT NULL DEFAULT 0,
-      is_banned INTEGER NOT NULL DEFAULT 0,
-      signals_json TEXT,
-      last_seen_at INTEGER NOT NULL DEFAULT (unixepoch()),
-      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+      last_seen TEXT,
+      meta_json TEXT NOT NULL DEFAULT '{}',
+      last_seen_at INTEGER,
+      signals_json TEXT NOT NULL DEFAULT '{}'
     )`,
     `CREATE TABLE IF NOT EXISTS admins (
       user_id INTEGER PRIMARY KEY,
@@ -875,6 +875,57 @@ export async function forceReverifyAllNonOwners(
 }
 
 /**
+ * Safely parses `devices.meta_json` (which stores `linked_uids`, `is_banned`, etc.).
+ */
+export function parseDeviceMeta(
+  raw: string | null | undefined,
+  fallbackFirstUserId?: number | null
+): DeviceMeta {
+  let linked: number[] = [];
+  let isBanned = false;
+  let emulatorReasons: string[] | undefined;
+  let ownerExempt: boolean | undefined;
+
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        if (Array.isArray(parsed.linked_uids)) {
+          linked = Array.from(
+            new Set(
+              parsed.linked_uids
+                .map((v) => normalizeUserId(v))
+                .filter((v): v is number => v !== null)
+            )
+          );
+        }
+        isBanned = parsed.is_banned === true || parsed.is_banned === 1;
+        if (Array.isArray(parsed.emulator_reasons)) {
+          emulatorReasons = parsed.emulator_reasons.map(String);
+        }
+        if (typeof parsed.owner_exempt === 'boolean') {
+          ownerExempt = parsed.owner_exempt;
+        }
+      }
+    } catch {
+      // Fall back to empty defaults
+    }
+  }
+
+  const fb = normalizeUserId(fallbackFirstUserId);
+  if (fb && !linked.includes(fb)) {
+    linked.unshift(fb);
+  }
+
+  return {
+    linked_uids: linked,
+    is_banned: isBanned,
+    ...(emulatorReasons ? { emulator_reasons: emulatorReasons } : {}),
+    ...(ownerExempt !== undefined ? { owner_exempt: ownerExempt } : {}),
+  };
+}
+
+/**
  * Guarantees OWNER_ID remains device_verified = 1 and unflagged on owner's device rows.
  */
 export async function ensureOwnerUnflagged(
@@ -882,6 +933,7 @@ export async function ensureOwnerUnflagged(
   ownerId: number
 ): Promise<void> {
   try {
+    const nowIso = new Date().toISOString();
     await db.batch([
       db
         .prepare(
@@ -896,11 +948,12 @@ export async function ensureOwnerUnflagged(
         .prepare(
           `UPDATE devices
            SET is_flagged = 0,
-               is_banned = 0,
+               meta_json = json_set(COALESCE(NULLIF(meta_json, ''), '{}'), '$.is_banned', json('false')),
+               last_seen = ?,
                last_seen_at = unixepoch()
-           WHERE first_uid = ? OR linked_uids LIKE ?`
+           WHERE first_user_id = ? OR meta_json LIKE ?`
         )
-        .bind(ownerId, `%${ownerId}%`),
+        .bind(nowIso, ownerId, `%${ownerId}%`),
     ]);
   } catch {
     // Non-fatal defensive guard
@@ -1236,26 +1289,6 @@ export async function upsertDeviceAndVerifyUser(
     .bind(params.deviceHash)
     .first<DeviceRow>();
 
-  // Helper to parse linked_uids cleanly
-  const parseLinkedUids = (raw: string | undefined, fallbackUid: number): number[] => {
-    try {
-      const parsed = JSON.parse(raw || '[]');
-      if (Array.isArray(parsed)) {
-        return Array.from(
-          new Set(
-            parsed
-              .map((v) => normalizeUserId(v))
-              .filter((v): v is number => v !== null)
-          )
-        );
-      }
-    } catch {
-      // fallback below
-    }
-    const fb = normalizeUserId(fallbackUid);
-    return fb ? [fb] : [];
-  };
-
   // Cross-check persistenceToken inside signals_json (ignore OWNER_ID so owner accounts never self-flag)
   let tokenMatchedClone = false;
   if (!isOwner && persistenceToken.length >= 16) {
@@ -1263,19 +1296,21 @@ export async function upsertDeviceAndVerifyUser(
       .prepare(
         `SELECT * FROM devices
          WHERE signals_json LIKE ?
-         ORDER BY last_seen_at DESC
+         ORDER BY COALESCE(last_seen_at, 0) DESC
          LIMIT 5`
       )
       .bind(`%${persistenceToken.replace(/[%_]/g, '')}%`)
       .all<DeviceRow>();
 
     for (const row of tokenRows.results || []) {
-      const rowUids = parseLinkedUids(row.linked_uids, row.first_uid);
-      const otherNonOwnerUid = rowUids.some((id) => id !== userId && id !== ownerId);
+      const rowMeta = parseDeviceMeta(row.meta_json, row.first_user_id);
+      const otherNonOwnerUid = rowMeta.linked_uids.some(
+        (id) => id !== userId && id !== ownerId
+      );
       if (otherNonOwnerUid) {
         tokenMatchedClone = true;
         if (!existingDevice) existingDevice = row;
-        if (Number(row.is_banned) === 1) {
+        if (rowMeta.is_banned) {
           return {
             ok: false,
             verified: false,
@@ -1284,7 +1319,7 @@ export async function upsertDeviceAndVerifyUser(
             emulatorReasons,
             tokenMatchedClone: true,
             ownerExempt: false,
-            accountCount: rowUids.length,
+            accountCount: rowMeta.linked_uids.length,
             isCluster: true,
             isBannedDevice: true,
             deviceVerifiedSet: false,
@@ -1298,9 +1333,12 @@ export async function upsertDeviceAndVerifyUser(
     }
   }
 
+  const existingMeta = existingDevice
+    ? parseDeviceMeta(existingDevice.meta_json, existingDevice.first_user_id)
+    : { linked_uids: [] as number[], is_banned: false };
+
   // Non-owner banned device gate (OWNER_ID is always exempt)
-  if (!isOwner && existingDevice && Number(existingDevice.is_banned) === 1) {
-    const existingUids = parseLinkedUids(existingDevice.linked_uids, existingDevice.first_uid);
+  if (!isOwner && existingDevice && existingMeta.is_banned) {
     return {
       ok: false,
       verified: false,
@@ -1309,8 +1347,8 @@ export async function upsertDeviceAndVerifyUser(
       emulatorReasons,
       tokenMatchedClone,
       ownerExempt: false,
-      accountCount: existingUids.length,
-      isCluster: existingUids.length > 1,
+      accountCount: existingMeta.linked_uids.length,
+      isCluster: existingMeta.linked_uids.length > 1,
       isBannedDevice: true,
       deviceVerifiedSet: false,
       deviceChanges: 0,
@@ -1319,77 +1357,86 @@ export async function upsertDeviceAndVerifyUser(
     };
   }
 
-  const linkedUids = existingDevice
-    ? parseLinkedUids(existingDevice.linked_uids, existingDevice.first_uid)
-    : [];
+  const linkedUids = [...existingMeta.linked_uids];
   if (!linkedUids.includes(userId)) {
     linkedUids.push(userId);
   }
 
   // Compute non-owner collision count so OWNER_ID sharing a device never flags anyone
   const nonOwnerUids = linkedUids.filter((id) => id !== ownerId);
-  const ownerOwnsDevice = linkedUids.includes(ownerId) || existingDevice?.first_uid === ownerId;
+  const ownerOwnsDevice =
+    linkedUids.includes(ownerId) || existingDevice?.first_user_id === ownerId;
   const accountCount = linkedUids.length;
   const isCluster = !isOwner && (nonOwnerUids.length > 1 || tokenMatchedClone);
   const isFlaggedClone = !isOwner && (isCluster || emulatorReasons.length > 0);
-  const isFlaggedVal = isOwner || ownerOwnsDevice && nonOwnerUids.length <= 1
-    ? 0
-    : isFlaggedClone
-      ? 1
-      : existingDevice?.is_flagged
+  const isFlaggedVal =
+    isOwner || (ownerOwnsDevice && nonOwnerUids.length <= 1)
+      ? 0
+      : isFlaggedClone
         ? 1
-        : 0;
-  const isBannedVal = isOwner ? 0 : Number(existingDevice?.is_banned ?? 0);
+        : existingDevice?.is_flagged
+          ? 1
+          : 0;
+  const isBannedVal = isOwner ? false : Boolean(existingMeta.is_banned);
+  const nextMetaJson = JSON.stringify({
+    linked_uids: linkedUids,
+    is_banned: isBannedVal,
+    owner_exempt: isOwner || ownerOwnsDevice,
+    ...(emulatorReasons.length > 0 ? { emulator_reasons: emulatorReasons } : {}),
+  });
+  const nowIso = new Date().toISOString();
 
   const deviceStmt =
     existingDevice && existingDevice.device_hash === params.deviceHash
       ? db
           .prepare(
             `UPDATE devices
-             SET account_count = ?,
-                 linked_uids = ?,
+             SET first_user_id = COALESCE(first_user_id, ?),
+                 account_count = ?,
                  is_flagged = ?,
-                 is_banned = ?,
-                 signals_json = ?,
-                 last_seen_at = unixepoch()
+                 last_seen = ?,
+                 meta_json = ?,
+                 last_seen_at = unixepoch(),
+                 signals_json = ?
              WHERE device_hash = ?`
           )
           .bind(
+            isOwner ? ownerId : userId,
             accountCount,
-            JSON.stringify(linkedUids),
             isFlaggedVal,
-            isBannedVal,
+            nowIso,
+            nextMetaJson,
             params.signalsJson,
             params.deviceHash
           )
       : db
           .prepare(
             `INSERT INTO devices (
-               device_hash, first_uid, account_count, linked_uids,
-               is_flagged, is_banned, signals_json, last_seen_at, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch())
+               device_hash, first_user_id, account_count, is_flagged,
+               last_seen, meta_json, last_seen_at, signals_json
+             ) VALUES (?, ?, ?, ?, ?, ?, unixepoch(), ?)
              ON CONFLICT(device_hash) DO UPDATE SET
+               first_user_id = COALESCE(devices.first_user_id, excluded.first_user_id),
                account_count = excluded.account_count,
-               linked_uids = excluded.linked_uids,
-               is_flagged = CASE WHEN ? = 1 THEN 0 ELSE MAX(devices.is_flagged, excluded.is_flagged) END,
-               is_banned = CASE WHEN ? = 1 THEN 0 ELSE devices.is_banned END,
-               signals_json = excluded.signals_json,
-               last_seen_at = unixepoch()`
+               is_flagged = CASE WHEN ? = 1 THEN 0 ELSE MAX(COALESCE(devices.is_flagged, 0), excluded.is_flagged) END,
+               last_seen = excluded.last_seen,
+               meta_json = excluded.meta_json,
+               last_seen_at = unixepoch(),
+               signals_json = excluded.signals_json`
           )
           .bind(
             params.deviceHash,
-            isOwner ? ownerId : existingDevice?.first_uid ?? userId,
+            isOwner ? ownerId : existingDevice?.first_user_id ?? userId,
             accountCount,
-            JSON.stringify(linkedUids),
             isFlaggedVal,
-            isBannedVal,
+            nowIso,
+            nextMetaJson,
             params.signalsJson,
-            isOwner ? 1 : 0,
             isOwner ? 1 : 0
           );
 
   const isOriginalOwner =
-    !existingDevice || existingDevice.first_uid === userId || nonOwnerUids[0] === userId;
+    !existingDevice || existingDevice.first_user_id === userId || nonOwnerUids[0] === userId;
   const shouldSetDeviceVerified =
     isOwner ||
     !isFlaggedClone ||

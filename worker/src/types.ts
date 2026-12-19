@@ -160,14 +160,20 @@ export interface UserRow {
 
 export interface DeviceRow {
   device_hash: string;
-  first_uid: number;
+  first_user_id: number | null;
   account_count: number;
-  linked_uids: string;
   is_flagged: number;
-  is_banned: number;
+  last_seen: string | null;
+  meta_json: string | null;
+  last_seen_at: number | null;
   signals_json: string | null;
-  last_seen_at: number;
-  created_at: number;
+}
+
+export interface DeviceMeta {
+  linked_uids: number[];
+  is_banned: boolean;
+  emulator_reasons?: string[];
+  owner_exempt?: boolean;
 }
 
 export interface ForceChannelRow {

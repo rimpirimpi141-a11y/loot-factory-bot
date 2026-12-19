@@ -13,6 +13,7 @@ import {
   getUser,
   isAdmin,
   listUsersSafe,
+  parseDeviceMeta,
   rejectWithdrawalAndRefund,
   setPendingAction,
   updateSetting,
@@ -830,8 +831,8 @@ export async function handleAdminCallback(
     const devStats = await env.DB.prepare(
       `SELECT
          COUNT(*) AS total_devices,
-         SUM(CASE WHEN account_count > 1 THEN 1 ELSE 0 END) AS clusters,
-         SUM(CASE WHEN is_banned = 1 THEN 1 ELSE 0 END) AS banned_devices
+         SUM(CASE WHEN COALESCE(account_count, 0) > 1 THEN 1 ELSE 0 END) AS clusters,
+         SUM(CASE WHEN COALESCE(meta_json, '') LIKE '%"is_banned":true%' THEN 1 ELSE 0 END) AS banned_devices
        FROM devices`
     ).first<{ total_devices: number; clusters: number; banned_devices: number }>();
 
@@ -1104,17 +1105,22 @@ export async function handleAdminCallback(
     const settings = await getSettings(env.DB, env);
     const rows = await env.DB.prepare(
       `SELECT * FROM devices
-       WHERE account_count > 1 OR is_flagged = 1 OR is_banned = 1
-       ORDER BY is_banned DESC, account_count DESC, last_seen_at DESC
+       WHERE COALESCE(account_count, 0) > 1
+          OR COALESCE(is_flagged, 0) = 1
+          OR COALESCE(meta_json, '') LIKE '%"is_banned":true%'
+       ORDER BY is_flagged DESC, account_count DESC, COALESCE(last_seen_at, 0) DESC
        LIMIT 5 OFFSET ?`
     )
       .bind(offset * 5)
       .all<DeviceRow>();
-    const clusters = rows.results || [];
+    const clusters = (rows.results || []).map((d) => ({
+      row: d,
+      meta: parseDeviceMeta(d.meta_json, d.first_user_id),
+    }));
     const textLines = clusters
       .map(
-        (d) =>
-          `• <code>${d.device_hash.slice(0, 12)}...</code> | Accs: <b>${d.account_count}</b> | ${d.is_banned ? '🚫 BANNED' : d.is_flagged ? '⚠️ FLAGGED' : 'OK'}\n  UIDs: <code>${escapeHtml(d.linked_uids)}</code>`
+        ({ row: d, meta }) =>
+          `• <code>${d.device_hash.slice(0, 12)}...</code> | Accs: <b>${d.account_count}</b> | ${meta.is_banned ? '🚫 BANNED' : d.is_flagged ? '⚠️ FLAGGED' : 'OK'}\n  UIDs: <code>${escapeHtml(JSON.stringify(meta.linked_uids))}</code>`
       )
       .join('\n\n');
 
@@ -1131,11 +1137,11 @@ export async function handleAdminCallback(
           style: 'danger',
         },
       ],
-      ...clusters.map((d) => [
+      ...clusters.map(({ row: d, meta }) => [
         {
-          text: `${d.is_banned ? 'Unban' : 'Ban'} ${d.device_hash.slice(0, 8)} (${d.account_count} acc)`,
+          text: `${meta.is_banned ? 'Unban' : 'Ban'} ${d.device_hash.slice(0, 8)} (${d.account_count} acc)`,
           callback_data: `adm:dev_toggle:${d.device_hash.slice(0, 16)}:${offset}`,
-          style: (d.is_banned ? 'success' : 'danger') as 'success' | 'danger',
+          style: (meta.is_banned ? 'success' : 'danger') as 'success' | 'danger',
         },
       ]),
     ];
@@ -1178,17 +1184,22 @@ export async function handleAdminCallback(
       await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Device not found', true);
       return true;
     }
-    if (dev.first_uid === ownerId) {
+    const devMeta = parseDeviceMeta(dev.meta_json, dev.first_user_id);
+    if (dev.first_user_id === ownerId || devMeta.linked_uids.includes(ownerId)) {
       await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Owner device is exempt from bans.', true);
       return true;
     }
-    const nextBan = dev.is_banned ? 0 : 1;
+    const nextBan = !devMeta.is_banned;
+    const updatedMetaJson = JSON.stringify({
+      ...devMeta,
+      is_banned: nextBan,
+    });
     await env.DB.prepare(
-      'UPDATE devices SET is_banned = ?, is_flagged = 1, last_seen_at = unixepoch() WHERE device_hash = ?'
+      'UPDATE devices SET meta_json = ?, is_flagged = 1, last_seen = ?, last_seen_at = unixepoch() WHERE device_hash = ?'
     )
-      .bind(nextBan, dev.device_hash)
+      .bind(updatedMetaJson, new Date().toISOString(), dev.device_hash)
       .run();
-    if (nextBan === 1) {
+    if (nextBan) {
       await env.DB.prepare(
         'UPDATE users SET device_verified = 0, device_verified_at = 0, updated_at = unixepoch() WHERE device_hash = ? AND user_id != ?'
       )
@@ -1205,17 +1216,22 @@ export async function handleAdminCallback(
     const settings = await getSettings(env.DB, env);
     const rows = await env.DB.prepare(
       `SELECT * FROM devices
-       WHERE account_count > 1 OR is_flagged = 1 OR is_banned = 1
-       ORDER BY is_banned DESC, account_count DESC, last_seen_at DESC
+       WHERE COALESCE(account_count, 0) > 1
+          OR COALESCE(is_flagged, 0) = 1
+          OR COALESCE(meta_json, '') LIKE '%"is_banned":true%'
+       ORDER BY is_flagged DESC, account_count DESC, COALESCE(last_seen_at, 0) DESC
        LIMIT 5 OFFSET ?`
     )
       .bind(returnOffset * 5)
       .all<DeviceRow>();
-    const clusters = rows.results || [];
+    const clusters = (rows.results || []).map((d) => ({
+      row: d,
+      meta: parseDeviceMeta(d.meta_json, d.first_user_id),
+    }));
     const textLines = clusters
       .map(
-        (d) =>
-          `• <code>${d.device_hash.slice(0, 12)}...</code> | Accs: <b>${d.account_count}</b> | ${d.is_banned ? '🚫 BANNED' : d.is_flagged ? '⚠️ FLAGGED' : 'OK'}\n  UIDs: <code>${escapeHtml(d.linked_uids)}</code>`
+        ({ row: d, meta }) =>
+          `• <code>${d.device_hash.slice(0, 12)}...</code> | Accs: <b>${d.account_count}</b> | ${meta.is_banned ? '🚫 BANNED' : d.is_flagged ? '⚠️ FLAGGED' : 'OK'}\n  UIDs: <code>${escapeHtml(JSON.stringify(meta.linked_uids))}</code>`
       )
       .join('\n\n');
 
@@ -1233,12 +1249,17 @@ export async function handleAdminCallback(
             callback_data: 'adm:dev_toggle_strict',
             style: settings.strict_device_mode ? 'success' : 'danger',
           },
-        ],
-        ...clusters.map((d) => [
           {
-            text: `${d.is_banned ? 'Unban' : 'Ban'} ${d.device_hash.slice(0, 8)} (${d.account_count} acc)`,
+            text: '♻️ Force Re-Verify All',
+            callback_data: 'adm:dev_reverify_all',
+            style: 'danger',
+          },
+        ],
+        ...clusters.map(({ row: d, meta }) => [
+          {
+            text: `${meta.is_banned ? 'Unban' : 'Ban'} ${d.device_hash.slice(0, 8)} (${d.account_count} acc)`,
             callback_data: `adm:dev_toggle:${d.device_hash.slice(0, 16)}:${returnOffset}`,
-            style: (d.is_banned ? 'success' : 'danger') as 'success' | 'danger',
+            style: (meta.is_banned ? 'success' : 'danger') as 'success' | 'danger',
           },
         ]),
         [

@@ -36,14 +36,13 @@ CREATE TABLE IF NOT EXISTS users (
 
 CREATE TABLE IF NOT EXISTS devices (
   device_hash TEXT PRIMARY KEY,
-  first_uid INTEGER NOT NULL,
+  first_user_id INTEGER,
   account_count INTEGER NOT NULL DEFAULT 1,
-  linked_uids TEXT NOT NULL DEFAULT '[]',
   is_flagged INTEGER NOT NULL DEFAULT 0,
-  is_banned INTEGER NOT NULL DEFAULT 0,
-  signals_json TEXT,
-  last_seen_at INTEGER NOT NULL DEFAULT (unixepoch()),
-  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  last_seen TEXT,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  last_seen_at INTEGER,
+  signals_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS admins (

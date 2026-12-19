@@ -130,7 +130,7 @@ async function resolveMiniAppUserId(
       ok: false,
       statusCode: 401,
       reason: check.reason || 'invalid_init_data',
-      error: `Invalid or expired Telegram WebApp signature (${check.reason || 'invalid_init_data'}).`,
+      error: `Invalid Telegram session (${check.reason || 'invalid_init_data'}). Open from the bot's Verify button inside Telegram and ensure Worker BOT_TOKEN matches this bot.`,
     };
   }
 
@@ -146,7 +146,7 @@ async function resolveMiniAppUserId(
     ok: false,
     statusCode: 403,
     reason: 'missing_init_data',
-    error: 'Open inside Loot Factory Telegram Mini App.',
+    error: "Open from the bot's Verify button inside Telegram (direct browser access is blocked).",
   };
 }
 
