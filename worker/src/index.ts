@@ -20,6 +20,7 @@ import {
 } from './handlers/user';
 import {
   handleGetVerify,
+  handleOptionsVerify,
   handlePostVerifyDevice,
   handlePostVerifyStatus,
 } from './handlers/verify';
@@ -60,7 +61,15 @@ export default {
       return handleGetVerify(request);
     }
 
-    // 3. Authenticated Mini App Verification Status Check
+    // 3. CORS Preflight for cross-origin Mini App -> Worker calls
+    if (
+      request.method === 'OPTIONS' &&
+      (pathname === '/api/verify-device' || pathname === '/api/verify-status')
+    ) {
+      return handleOptionsVerify(request);
+    }
+
+    // 4. Authenticated Mini App Verification Status Check
     if (request.method === 'POST' && pathname === '/api/verify-status') {
       await ensureSchema(env.DB, {
         logsGroupId: getDefaultLogsGroupId(env),
@@ -69,7 +78,7 @@ export default {
       return handlePostVerifyStatus(request, env);
     }
 
-    // 4. Server-side Device Verification & Strict Cluster Tracking API
+    // 5. Server-side Device Verification & Strict Cluster Tracking API
     if (request.method === 'POST' && pathname === '/api/verify-device') {
       await ensureSchema(env.DB, {
         logsGroupId: getDefaultLogsGroupId(env),

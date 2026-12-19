@@ -59,6 +59,24 @@ interface DeviceSignals {
   persistenceToken: string;
 }
 
+const DEFAULT_WORKER_API_BASE =
+  'https://loot-factory-bot.rimpirimpi141.workers.dev';
+
+function resolveApiBase(): string {
+  const override = (
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ?.VITE_API_BASE_URL || ''
+  )
+    .trim()
+    .replace(/\/$/, '');
+  if (override) return override;
+  const host = window.location.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1') {
+    return '';
+  }
+  return DEFAULT_WORKER_API_BASE;
+}
+
 async function sha256Hex(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input);
   const digest = await crypto.subtle.digest('SHA-256', bytes);
@@ -292,11 +310,12 @@ export default function App() {
 
     let cancelled = false;
 
-    // Fetch live bot verification status
+    // Fetch live bot verification status directly from Cloudflare Worker D1 API
     (async () => {
       try {
+        const apiBase = resolveApiBase();
         const numericUid = resolvedUid ? Math.trunc(Number(resolvedUid)) : undefined;
-        const res = await fetch('/api/verify-status', {
+        const res = await fetch(`${apiBase}/api/verify-status`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -418,8 +437,9 @@ export default function App() {
     setDeviceStepLabel('Verifying...');
 
     try {
+      const apiBase = resolveApiBase();
       const numericUid = Math.trunc(Number(uid));
-      const res = await fetch('/api/verify-device', {
+      const res = await fetch(`${apiBase}/api/verify-device`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -430,11 +450,14 @@ export default function App() {
           signals,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({} as Record<string, unknown>));
       const isVerifiedOk =
-        Boolean(data.ok) && (data.verified === true || data.device_verified === true);
+        res.ok &&
+        Boolean(data.ok) &&
+        (data.verified === true || data.device_verified === true);
       const statusCode: VerifyStatusCode =
-        data.status || (isVerifiedOk ? 'verified' : 'invalid_init_data');
+        (data.status as VerifyStatusCode | undefined) ||
+        (isVerifiedOk ? 'verified' : 'invalid_init_data');
 
       if (typeof data.channel_verified === 'boolean') {
         setChannelVerified(data.channel_verified);
@@ -443,7 +466,7 @@ export default function App() {
         );
       }
 
-      if (!res.ok || !data.ok) {
+      if (!res.ok || !data.ok || !isVerifiedOk) {
         const isWarn = statusCode === 'flagged_clone';
         setDeviceStepState(isWarn ? 'warn' : 'err');
         setDeviceStepLabel(
@@ -451,10 +474,11 @@ export default function App() {
             ? 'Blocked'
             : isWarn
               ? 'Flagged clone'
-              : 'Rejected'
+              : `HTTP ${res.status}`
         );
+        const errText = String(data.error || `Request failed (HTTP ${res.status}).`);
         const reasonSuffix =
-          data.reason && typeof data.reason === 'string' && !String(data.error || '').includes(data.reason)
+          data.reason && typeof data.reason === 'string' && !errText.includes(data.reason)
             ? ` (${data.reason})`
             : '';
         setResult({
@@ -465,9 +489,9 @@ export default function App() {
               ? 'Device Blocked'
               : statusCode === 'flagged_clone'
                 ? 'Duplicate Device Flagged'
-                : 'Verification Failed',
-          message: `${data.error || 'Verification rejected.'}${reasonSuffix}`,
-          accountCount: data.accountCount,
+                : `Verification Failed (HTTP ${res.status})`,
+          message: `HTTP ${res.status}: ${errText}${reasonSuffix}`,
+          accountCount: typeof data.accountCount === 'number' ? data.accountCount : undefined,
         });
         return;
       }
@@ -479,23 +503,26 @@ export default function App() {
       setDeviceStepLabel(isCluster ? 'Cluster noted' : 'Verified');
       setResult({
         kind: isCluster ? 'warn' : 'ok',
-        status: isVerifiedOk ? 'verified' : statusCode,
+        status: 'verified',
         title: isCluster ? 'Verified with Warning' : 'Device Shield Verified',
-        accountCount: data.accountCount,
+        accountCount: typeof data.accountCount === 'number' ? data.accountCount : undefined,
         message:
-          data.message ||
-          (isCluster
-            ? `Device linked with cluster warning (${data.accountCount} accounts).`
-            : 'Device verified successfully! Return to the bot to claim your reward.'),
+          String(
+            data.message ||
+              (isCluster
+                ? `Device linked with cluster warning (${data.accountCount} accounts).`
+                : 'Device verified successfully! Return to the bot to claim your reward.')
+          ),
       });
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network error';
       setDeviceStepState('err');
       setDeviceStepLabel('Network error');
       setResult({
         kind: 'err',
         status: 'invalid_init_data',
         title: 'Connection Error',
-        message: 'Network error while verifying device. Please retry.',
+        message: `Could not reach verification API: ${msg}`,
       });
     } finally {
       setSubmitting(false);

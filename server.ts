@@ -143,11 +143,51 @@ function resolveAuthenticatedUid(
   };
 }
 
+const ALLOWED_CORS_ORIGINS = new Set([
+  'https://loot-factory.ai.studio',
+  'https://loot-factory-bot.rimpirimpi141.workers.dev',
+]);
+
+function applyCorsHeaders(req: express.Request, res: express.Response): void {
+  const origin = String(req.headers.origin || '').trim();
+  let allowOrigin = 'https://loot-factory.ai.studio';
+  if (ALLOWED_CORS_ORIGINS.has(origin)) {
+    allowOrigin = origin;
+  } else {
+    try {
+      const parsed = new URL(origin);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        (parsed.protocol === 'https:' &&
+          (host.endsWith('.ai.studio') ||
+            host.endsWith('.workers.dev') ||
+            host.endsWith('.run.app'))) ||
+        host === 'localhost' ||
+        host === '127.0.0.1'
+      ) {
+        allowOrigin = origin;
+      }
+    } catch {
+      // keep default
+    }
+  }
+  res.setHeader('Access-Control-Allow-Origin', allowOrigin);
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Max-Age', '86400');
+  res.setHeader('Vary', 'Origin');
+}
+
 async function startServer() {
   const app = express();
   const port = 3000;
 
   app.use(express.json({ limit: '1mb' }));
+
+  app.options(['/api/verify-device', '/api/verify-status'], (req, res) => {
+    applyCorsHeaders(req, res);
+    res.status(204).end();
+  });
 
   app.get('/verify', (req, res) => {
     const uid = String(req.query.uid || '');
@@ -157,6 +197,7 @@ async function startServer() {
   });
 
   app.post('/api/verify-status', (req, res) => {
+    applyCorsHeaders(req, res);
     const { initData, uid, user_id } = req.body as {
       initData?: string;
       uid?: number | string;
@@ -199,6 +240,7 @@ async function startServer() {
   });
 
   app.post('/api/verify-device', (req, res) => {
+    applyCorsHeaders(req, res);
     const { uid, user_id, initData, device_hash, signals } = req.body as {
       uid?: number | string;
       user_id?: number | string;

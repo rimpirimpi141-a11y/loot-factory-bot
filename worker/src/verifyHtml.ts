@@ -895,31 +895,36 @@ export function renderVerifyAppHtml(initialUid: string): string {
               signals: collectedSignals,
             }),
           });
-          const data = await res.json();
-          const isVerifiedOk = Boolean(data.ok) && (data.verified === true || data.device_verified === true);
+          const data = await res.json().catch(function () { return {}; });
+          const isVerifiedOk =
+            res.ok &&
+            Boolean(data.ok) &&
+            (data.verified === true || data.device_verified === true);
           const statusCode = data.status || (isVerifiedOk ? 'verified' : 'invalid_init_data');
 
           if (typeof data.channel_verified === 'boolean') {
             setStep1(data.channel_verified, data.channel_verified ? 'Joined & synced' : 'Pending in bot');
           }
 
-          if (!res.ok || !data.ok) {
+          if (!res.ok || !data.ok || !isVerifiedOk) {
             const isWarn = statusCode === 'flagged_clone';
+            const errText = data.error || ('Request failed (HTTP ' + res.status + ').');
             const reasonSuffix =
-              data.reason && typeof data.reason === 'string' && String(data.error || '').indexOf(data.reason) === -1
+              data.reason && typeof data.reason === 'string' && String(errText).indexOf(data.reason) === -1
                 ? ' (' + data.reason + ')'
                 : '';
+            const fullMsg = 'HTTP ' + res.status + ': ' + errText + reasonSuffix;
             setRadar(
               isWarn ? 'warn' : 'err',
               statusCode === 'banned_device'
                 ? 'Device Blocked'
                 : statusCode === 'flagged_clone'
                   ? 'Duplicate Device Flagged'
-                  : 'Verification Failed',
-              (data.error || 'This device could not be verified.') + reasonSuffix
+                  : 'Verification Failed (HTTP ' + res.status + ')',
+              fullMsg
             );
-            setStep2(isWarn ? 'warn' : 'err', statusCode === 'banned_device' ? 'Blocked' : isWarn ? 'Flagged clone' : 'Rejected');
-            showStatus(isWarn ? 'warn' : 'err', (data.error || 'Verification failed.') + reasonSuffix, statusCode);
+            setStep2(isWarn ? 'warn' : 'err', statusCode === 'banned_device' ? 'Blocked' : isWarn ? 'Flagged clone' : 'HTTP ' + res.status);
+            showStatus(isWarn ? 'warn' : 'err', fullMsg, statusCode);
             verifyBtn.disabled = statusCode === 'banned_device';
             verifyBtn.textContent = statusCode === 'banned_device' ? 'Device Blocked' : 'Retry Verification';
             closeBtn.style.display = 'block';
@@ -936,7 +941,7 @@ export function renderVerifyAppHtml(initialUid: string): string {
           showStatus(
             isCluster ? 'warn' : 'ok',
             data.message || 'Device verified! Return to the bot to claim your reward.',
-            isVerifiedOk ? 'verified' : statusCode
+            'verified'
           );
           verifyBtn.textContent = 'Device Verified';
           closeBtn.style.display = 'block';

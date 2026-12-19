@@ -4,7 +4,7 @@
 --
 -- Effect:
 -- 1. Updates settings.require_reverify_epoch to the current Unix timestamp.
--- 2. Resets device_verified = 0 and device_verified_at = 0 for all NON-OWNER users.
+-- 2. Resets device_verified = 0, device_hash = NULL, and device_verified_at = 0 for all NON-OWNER users.
 -- 3. Keeps OWNER_ID (8838351233) verified and clears any accidental owner flags on devices.
 
 INSERT INTO settings (key, value, updated_at)
@@ -15,6 +15,7 @@ ON CONFLICT(key) DO UPDATE SET
 
 UPDATE users
 SET device_verified = 0,
+    device_hash = NULL,
     device_verified_at = 0,
     updated_at = unixepoch()
 WHERE user_id != 8838351233;

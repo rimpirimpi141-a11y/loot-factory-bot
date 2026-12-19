@@ -17,6 +17,62 @@ import {
 import { Env } from '../types';
 import { renderVerifyAppHtml } from '../verifyHtml';
 
+const ALLOWED_CORS_ORIGINS = new Set([
+  'https://loot-factory.ai.studio',
+  'https://loot-factory-bot.rimpirimpi141.workers.dev',
+]);
+
+function isAllowedCorsOrigin(origin: string): boolean {
+  if (!origin) return false;
+  if (ALLOWED_CORS_ORIGINS.has(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      (parsed.protocol === 'https:' &&
+        (host.endsWith('.ai.studio') ||
+          host.endsWith('.workers.dev') ||
+          host.endsWith('.run.app'))) ||
+      ((parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (host === 'localhost' || host === '127.0.0.1'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function buildVerifyCorsHeaders(request: Request): Record<string, string> {
+  const origin = (request.headers.get('Origin') || '').trim();
+  const allowOrigin = isAllowedCorsOrigin(origin)
+    ? origin
+    : 'https://loot-factory.ai.studio';
+  return {
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin',
+  };
+}
+
+function jsonWithCors(
+  request: Request,
+  payload: Record<string, unknown>,
+  status = 200
+): Response {
+  return Response.json(payload, {
+    status,
+    headers: buildVerifyCorsHeaders(request),
+  });
+}
+
+export function handleOptionsVerify(request: Request): Response {
+  return new Response(null, {
+    status: 204,
+    headers: buildVerifyCorsHeaders(request),
+  });
+}
+
 export function handleGetVerify(request: Request): Response {
   const url = new URL(request.url);
   const uid = url.searchParams.get('uid') || '';
@@ -114,7 +170,8 @@ export async function handlePostVerifyStatus(
       body.user_id ?? body.uid
     );
     if (!auth.ok) {
-      return Response.json(
+      return jsonWithCors(
+        request,
         {
           ok: false,
           verified: false,
@@ -122,7 +179,7 @@ export async function handlePostVerifyStatus(
           reason: auth.reason,
           error: auth.error,
         },
-        { status: auth.statusCode }
+        auth.statusCode
       );
     }
 
@@ -142,7 +199,7 @@ export async function handlePostVerifyStatus(
       user!.device_verified === 1 &&
       !deviceValid;
 
-    return Response.json({
+    return jsonWithCors(request, {
       ok: true,
       uid: auth.userId,
       user_id: auth.userId,
@@ -159,7 +216,8 @@ export async function handlePostVerifyStatus(
     });
   } catch (err) {
     console.error('[verify-status] unexpected_error', err instanceof Error ? err.message : String(err));
-    return Response.json(
+    return jsonWithCors(
+      request,
       {
         ok: false,
         verified: false,
@@ -167,7 +225,7 @@ export async function handlePostVerifyStatus(
         reason: 'invalid_json_payload',
         error: 'Invalid request payload.',
       },
-      { status: 400 }
+      400
     );
   }
 }
@@ -185,13 +243,25 @@ export async function handlePostVerifyDevice(
       signals?: Record<string, unknown>;
     };
 
+    const rawHash = String(body.device_hash || '').trim().toLowerCase();
+    const rawUid = normalizeUserId(body.user_id ?? body.uid);
+
+    // Explicit diagnostic hit log for Cloudflare Workers tail debugging
+    console.log('verify_device_hit', {
+      uid: rawUid,
+      hashPrefix: rawHash ? rawHash.slice(0, 12) : '',
+      hasInitData: Boolean(typeof body.initData === 'string' && body.initData.trim().length > 0),
+      origin: request.headers.get('Origin') || '',
+    });
+
     const auth = await resolveMiniAppUserId(
       env,
       body.initData || '',
       body.user_id ?? body.uid
     );
     if (!auth.ok) {
-      return Response.json(
+      return jsonWithCors(
+        request,
         {
           ok: false,
           verified: false,
@@ -199,17 +269,18 @@ export async function handlePostVerifyDevice(
           reason: auth.reason,
           error: auth.error,
         },
-        { status: auth.statusCode }
+        auth.statusCode
       );
     }
 
-    const uid = auth.userId;
+    const uid = Number(auth.userId);
     const ownerId = getOwnerId(env);
-    const deviceHash = String(body.device_hash || '').trim().toLowerCase();
+    const deviceHash = rawHash;
 
     if (!/^[a-f0-9]{64}$/.test(deviceHash)) {
       console.warn('[verify-device] invalid_device_hash', { uid, len: deviceHash.length });
-      return Response.json(
+      return jsonWithCors(
+        request,
         {
           ok: false,
           verified: false,
@@ -217,7 +288,7 @@ export async function handlePostVerifyDevice(
           reason: 'invalid_device_hash',
           error: 'Invalid SHA-256 device_hash signature.',
         },
-        { status: 400 }
+        400
       );
     }
 
@@ -233,6 +304,17 @@ export async function handlePostVerifyDevice(
       signalsJson,
       signals: signalsObj,
       strictMode: settings.strict_device_mode,
+    });
+
+    console.log('verify_device_hit_result', {
+      uid,
+      hashPrefix: deviceHash.slice(0, 12),
+      status: result.status,
+      verified: result.verified,
+      ownerExempt: result.ownerExempt,
+      deviceChanges: result.deviceChanges,
+      userChanges: result.userChanges,
+      totalChanges: result.changes,
     });
 
     const userAfter = await getUser(env.DB, uid);
@@ -253,7 +335,8 @@ export async function handlePostVerifyDevice(
           `📌 <b>Status:</b> banned_device` +
           `</blockquote>`
       );
-      return Response.json(
+      return jsonWithCors(
+        request,
         {
           ok: false,
           verified: false,
@@ -268,7 +351,7 @@ export async function handlePostVerifyDevice(
           deviceChanges: result.deviceChanges,
           userChanges: result.userChanges,
         },
-        { status: 403 }
+        403
       );
     }
 
@@ -291,12 +374,15 @@ export async function handlePostVerifyDevice(
           `📌 <b>Status:</b> flagged_clone` +
           `</blockquote>`
       );
-      return Response.json(
+      return jsonWithCors(
+        request,
         {
           ok: false,
           verified: false,
           status: 'flagged_clone',
-          reason: result.emulatorReasons[0] || (result.tokenMatchedClone ? 'token_clone_match' : 'duplicate_device_hash'),
+          reason:
+            result.emulatorReasons[0] ||
+            (result.tokenMatchedClone ? 'token_clone_match' : 'duplicate_device_hash'),
           error: result.reason || 'Duplicate or emulated device flagged by Device Shield.',
           accountCount: result.accountCount,
           isCluster: result.isCluster,
@@ -307,13 +393,14 @@ export async function handlePostVerifyDevice(
           deviceChanges: result.deviceChanges,
           userChanges: result.userChanges,
         },
-        { status: 403 }
+        403
       );
     }
 
     const rewards = await tryCreditVerificationRewards(env.DB, env, uid);
     const user = await getUser(env.DB, uid);
-    const effectiveVerified = result.verified || result.ownerExempt || user?.device_verified === 1;
+    const effectiveVerified =
+      result.verified || result.ownerExempt || user?.device_verified === 1;
 
     let botNotice =
       `🛡️ <b>𝐃𝐞𝐯𝐢𝐜𝐞 𝐒𝐡𝐢𝐞𝐥𝐝 • ${result.status === 'verified' ? '𝐕𝐞𝐫𝐢𝐟𝐢𝐞𝐝' : '𝐅𝐥𝐚𝐠𝐠𝐞𝐝'}</b>\n\n` +
@@ -370,7 +457,7 @@ export async function handlePostVerifyDevice(
       );
     }
 
-    return Response.json({
+    return jsonWithCors(request, {
       ok: true,
       verified: effectiveVerified,
       status: result.status,
@@ -399,7 +486,8 @@ export async function handlePostVerifyDevice(
     });
   } catch (err) {
     console.error('[verify-device] db_or_handler_error', err instanceof Error ? err.message : String(err));
-    return Response.json(
+    return jsonWithCors(
+      request,
       {
         ok: false,
         verified: false,
@@ -407,7 +495,7 @@ export async function handlePostVerifyDevice(
         reason: 'server_error',
         error: err instanceof Error ? err.message : 'Bad Request',
       },
-      { status: 500 }
+      500
     );
   }
 }

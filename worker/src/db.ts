@@ -1396,28 +1396,55 @@ export async function upsertDeviceAndVerifyUser(
     (!strictMode && !isCluster) ||
     (isOriginalOwner && emulatorReasons.length === 0);
 
-  const userStmt = db
+  const ensureUserStmt = db
     .prepare(
-      `UPDATE users
-       SET device_verified = ?,
-           device_verified_at = CASE WHEN ? = 1 THEN unixepoch() ELSE 0 END,
-           device_hash = ?,
-           updated_at = unixepoch(),
-           last_seen_at = unixepoch()
-       WHERE user_id = ?`
+      `INSERT OR IGNORE INTO users (
+         user_id, balance, total_earned, total_withdrawn, referral_count,
+         channel_verified, device_verified, device_verified_at,
+         signup_credited, refer_credited, is_banned,
+         created_at, last_seen_at, updated_at
+       ) VALUES (?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, unixepoch(), unixepoch(), unixepoch())`
     )
-    .bind(
-      shouldSetDeviceVerified ? 1 : 0,
-      shouldSetDeviceVerified ? 1 : 0,
-      params.deviceHash,
-      userId
-    );
+    .bind(userId);
 
-  // Atomic batch write: both `devices` AND `users` update together
-  const batchRes = await db.batch([deviceStmt, userStmt]);
-  const deviceChanges = Number(batchRes[0]?.meta?.changes ?? 0);
-  const userChanges = Number(batchRes[1]?.meta?.changes ?? 0);
+  const userStmt = shouldSetDeviceVerified
+    ? db
+        .prepare(
+          `UPDATE users
+           SET device_verified = 1,
+               device_verified_at = unixepoch(),
+               device_hash = ?1,
+               updated_at = unixepoch(),
+               last_seen_at = unixepoch()
+           WHERE user_id = ?2`
+        )
+        .bind(params.deviceHash, userId)
+    : db
+        .prepare(
+          `UPDATE users
+           SET device_verified = 0,
+               device_verified_at = 0,
+               device_hash = ?1,
+               updated_at = unixepoch(),
+               last_seen_at = unixepoch()
+           WHERE user_id = ?2`
+        )
+        .bind(params.deviceHash, userId);
+
+  // Atomic batch write: user row ensured, `devices` upserted, and `users` updated together
+  const batchRes = await db.batch([ensureUserStmt, deviceStmt, userStmt]);
+  const deviceChanges = Number(batchRes[1]?.meta?.changes ?? 0);
+  const userChanges = Number(batchRes[2]?.meta?.changes ?? 0);
   const totalChanges = deviceChanges + userChanges;
+
+  console.log('verify_device_db_batch', {
+    uid: userId,
+    hashPrefix: params.deviceHash.slice(0, 12),
+    shouldSetDeviceVerified,
+    ownerExempt: isOwner,
+    deviceChanges,
+    userChanges,
+  });
 
   if (shouldSetDeviceVerified && userChanges === 0) {
     console.warn('[verify-device] db_update_zero_rows', {
