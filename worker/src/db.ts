@@ -22,9 +22,22 @@ export interface SchemaHealthReport {
   giftCodeColumns: string[];
 }
 
+/**
+ * Strictly normalizes any Telegram user ID to a safe positive integer.
+ * Prevents string/float mismatches between Mini App JSON writes and D1 integer PK reads.
+ */
+export function normalizeUserId(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const cleaned = typeof value === 'string' ? value.trim() : value;
+  const num = Number(cleaned);
+  if (!Number.isFinite(num)) return null;
+  const intVal = Math.trunc(num);
+  if (!Number.isSafeInteger(intVal) || intVal <= 0) return null;
+  return intVal;
+}
+
 export function getOwnerId(env: Env): number {
-  const parsed = Number(env.OWNER_ID || LOCKED_OWNER_ID);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : LOCKED_OWNER_ID;
+  return normalizeUserId(env.OWNER_ID) ?? LOCKED_OWNER_ID;
 }
 
 export function getDefaultLogsGroupId(env: Env): string {
@@ -112,6 +125,7 @@ async function runSchemaBootstrap(
       upi_id TEXT,
       channel_verified INTEGER NOT NULL DEFAULT 0,
       device_verified INTEGER NOT NULL DEFAULT 0,
+      device_verified_at INTEGER NOT NULL DEFAULT 0,
       signup_credited INTEGER NOT NULL DEFAULT 0,
       refer_credited INTEGER NOT NULL DEFAULT 0,
       device_hash TEXT,
@@ -208,6 +222,7 @@ async function runSchemaBootstrap(
     ['upi_id', 'TEXT'],
     ['channel_verified', 'INTEGER DEFAULT 0'],
     ['device_verified', 'INTEGER DEFAULT 0'],
+    ['device_verified_at', 'INTEGER DEFAULT 0'],
     ['signup_credited', 'INTEGER DEFAULT 0'],
     ['refer_credited', 'INTEGER DEFAULT 0'],
     ['device_hash', 'TEXT'],
@@ -268,6 +283,16 @@ async function runSchemaBootstrap(
       `UPDATE users
        SET updated_at = COALESCE(NULLIF(updated_at, 0), NULLIF(last_seen_at, 0), unixepoch())
        WHERE updated_at IS NULL OR updated_at = 0`
+    )
+    .run();
+
+  // Backfill device_verified_at for already-verified rows so epoch checks are accurate
+  await db
+    .prepare(
+      `UPDATE users
+       SET device_verified_at = COALESCE(NULLIF(device_verified_at, 0), NULLIF(updated_at, 0), NULLIF(last_seen_at, 0), unixepoch())
+       WHERE COALESCE(device_verified, 0) = 1
+         AND (device_verified_at IS NULL OR device_verified_at = 0)`
     )
     .run();
 
@@ -358,6 +383,7 @@ async function runSchemaBootstrap(
          ('maintenance', '0'),
          ('verify_required', '1'),
          ('strict_device_mode', '1'),
+         ('require_reverify_epoch', '0'),
          ('logs_enabled', '1'),
          ('logs_channel_id', ?),
          ('strict_force_join', '1')`
@@ -461,6 +487,7 @@ function normalizeUserRow(raw: Record<string, unknown>): UserRow {
     upi_id: raw.upi_id != null ? String(raw.upi_id) : null,
     channel_verified: Number(raw.channel_verified ?? 0) ? 1 : 0,
     device_verified: Number(raw.device_verified ?? 0) ? 1 : 0,
+    device_verified_at: Number(raw.device_verified_at ?? 0) || 0,
     signup_credited: Number(raw.signup_credited ?? 0) ? 1 : 0,
     refer_credited: Number(raw.refer_credited ?? 0) ? 1 : 0,
     device_hash: raw.device_hash != null ? String(raw.device_hash) : null,
@@ -512,6 +539,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
     maintenance: false,
     verify_required: true,
     strict_device_mode: true,
+    require_reverify_epoch: 0,
     logs_enabled: true,
     logs_channel_id: getDefaultLogsGroupId(env),
     strict_force_join: true,
@@ -538,6 +566,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
         map.get('signup_bonus') ?? map.get('welcome_bonus') ?? String(defaults.welcome_bonus);
       const parsedBonus = Number(rawBonus);
       const bonusVal = Number.isFinite(parsedBonus) && parsedBonus >= 0 ? parsedBonus : 5;
+      const reverifyEpoch = Math.max(0, Math.trunc(Number(map.get('require_reverify_epoch') ?? 0) || 0));
 
       return {
         welcome_bonus: bonusVal,
@@ -548,6 +577,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
         maintenance: (map.get('maintenance') ?? '0') === '1',
         verify_required: (map.get('verify_required') ?? '1') !== '0',
         strict_device_mode: (map.get('strict_device_mode') ?? '1') !== '0',
+        require_reverify_epoch: reverifyEpoch,
         logs_enabled: (map.get('logs_enabled') ?? '1') !== '0',
         logs_channel_id: (map.get('logs_channel_id') || defaults.logs_channel_id).trim(),
         strict_force_join: (map.get('strict_force_join') ?? '1') !== '0',
@@ -560,6 +590,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
     if (!row) return defaults;
     const rawBonus = Number(row.signup_bonus ?? row.welcome_bonus ?? defaults.welcome_bonus);
     const bonusVal = Number.isFinite(rawBonus) && rawBonus >= 0 ? rawBonus : 5;
+    const reverifyEpoch = Math.max(0, Math.trunc(Number(row.require_reverify_epoch ?? 0) || 0));
 
     return {
       welcome_bonus: bonusVal,
@@ -570,6 +601,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
       maintenance: Number(row.maintenance ?? 0) === 1,
       verify_required: Number(row.verify_required ?? 1) !== 0,
       strict_device_mode: Number(row.strict_device_mode ?? 1) !== 0,
+      require_reverify_epoch: reverifyEpoch,
       logs_enabled: Number(row.logs_enabled ?? 1) !== 0,
       logs_channel_id: String(row.logs_channel_id || defaults.logs_channel_id).trim(),
       strict_force_join: Number(row.strict_force_join ?? 1) !== 0,
@@ -657,6 +689,7 @@ export async function updateSetting(
     'maintenance',
     'verify_required',
     'strict_device_mode',
+    'require_reverify_epoch',
     'logs_enabled',
     'logs_channel_id',
     'strict_force_join',
@@ -760,13 +793,118 @@ export async function ensureUser(
   return { user: normalizeUserRow(createdRaw), isNew: true };
 }
 
-export async function getUser(db: D1Database, userId: number): Promise<UserRow | null> {
+export async function getUser(db: D1Database, rawUserId: number): Promise<UserRow | null> {
+  const userId = normalizeUserId(rawUserId);
+  if (!userId) return null;
   await ensureSchema(db);
   const raw = await db
     .prepare('SELECT * FROM users WHERE user_id = ?')
     .bind(userId)
     .first<Record<string, unknown>>();
   return raw ? normalizeUserRow(raw) : null;
+}
+
+/**
+ * Checks whether a user's Device Shield verification is currently valid
+ * against `settings.require_reverify_epoch`.
+ * OWNER_ID is always exempt and never forced to re-verify.
+ */
+export function isUserDeviceVerificationValid(
+  user: UserRow,
+  settings: BotSettings,
+  ownerId: number
+): boolean {
+  const uid = normalizeUserId(user.user_id);
+  if (uid && uid === ownerId) return true;
+  if (user.device_verified !== 1) return false;
+  if (settings.require_reverify_epoch <= 0) return true;
+  const verifiedAt = Number(user.device_verified_at || 0);
+  return verifiedAt >= settings.require_reverify_epoch;
+}
+
+/**
+ * Triggers a fresh Device Shield re-verification requirement for all NON-OWNER users
+ * while keeping OWNER_ID verified and unflagged.
+ */
+export async function forceReverifyAllNonOwners(
+  db: D1Database,
+  ownerId: number
+): Promise<{ epoch: number; resetUsers: number }> {
+  await ensureSchema(db);
+  const epoch = Math.floor(Date.now() / 1000);
+  const mode = await detectSettingsMode(db);
+
+  const stmts: D1PreparedStatement[] = [];
+  if (mode === 'kv') {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO settings (key, value, updated_at)
+           VALUES ('require_reverify_epoch', ?, unixepoch())
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()`
+        )
+        .bind(String(epoch))
+    );
+  }
+  const resetStmt = db
+    .prepare(
+      `UPDATE users
+       SET device_verified = 0,
+           device_verified_at = 0,
+           updated_at = unixepoch()
+       WHERE user_id != ?`
+    )
+    .bind(ownerId);
+  stmts.push(resetStmt);
+
+  const ownerKeepStmt = db
+    .prepare(
+      `UPDATE users
+       SET device_verified = 1,
+           device_verified_at = unixepoch(),
+           updated_at = unixepoch()
+       WHERE user_id = ?`
+    )
+    .bind(ownerId);
+  stmts.push(ownerKeepStmt);
+
+  const results = await db.batch(stmts);
+  const resetIdx = mode === 'kv' ? 1 : 0;
+  const resetUsers = Number(results[resetIdx]?.meta?.changes ?? 0);
+  return { epoch, resetUsers };
+}
+
+/**
+ * Guarantees OWNER_ID remains device_verified = 1 and unflagged on owner's device rows.
+ */
+export async function ensureOwnerUnflagged(
+  db: D1Database,
+  ownerId: number
+): Promise<void> {
+  try {
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE users
+           SET device_verified = 1,
+               device_verified_at = COALESCE(NULLIF(device_verified_at, 0), unixepoch()),
+               updated_at = unixepoch()
+           WHERE user_id = ? AND COALESCE(device_verified, 0) != 1`
+        )
+        .bind(ownerId),
+      db
+        .prepare(
+          `UPDATE devices
+           SET is_flagged = 0,
+               is_banned = 0,
+               last_seen_at = unixepoch()
+           WHERE first_uid = ? OR linked_uids LIKE ?`
+        )
+        .bind(ownerId, `%${ownerId}%`),
+    ]);
+  } catch {
+    // Non-fatal defensive guard
+  }
 }
 
 export async function listUsersSafe(
@@ -950,11 +1088,12 @@ function detectEmulatorSignals(signals?: Record<string, unknown>): string[] {
   if (!signals || typeof signals !== 'object') return [];
   const reasons: string[] = [];
   const ua = String(signals.userAgent || '').toLowerCase();
+  const nestedWebgl = signals.webgl as Record<string, unknown> | undefined;
   const webglRenderer = String(
-    (signals.webgl as Record<string, unknown> | undefined)?.renderer || ''
+    signals.webglRenderer || nestedWebgl?.renderer || ''
   ).toLowerCase();
   const webglVendor = String(
-    (signals.webgl as Record<string, unknown> | undefined)?.vendor || ''
+    signals.webglVendor || nestedWebgl?.vendor || ''
   ).toLowerCase();
 
   if (signals.webdriver === true) reasons.push('webdriver_detected');
@@ -975,15 +1114,18 @@ function detectEmulatorSignals(signals?: Record<string, unknown>): string[] {
 }
 
 /**
- * Upserts device fingerprint hash, checks both `device_hash` AND persistent
- * localStorage/IndexedDB token for multi-account clones, flags emulator signals,
- * and updates BOTH `devices` AND `users` (`device_verified`, `device_hash`,
- * `updated_at`, `last_seen_at`).
+ * Atomic D1 Device Shield Sync:
+ * - Normalizes `user_id` to a safe positive integer.
+ * - Auto-initializes missing user rows so launching the Mini App before /start never fails.
+ * - Exempts OWNER_ID (8838351233) from ALL clone/multi-account/emulator self-flagging & blocking.
+ * - Executes `devices` upsert AND `users` update in a single atomic `db.batch(...)`.
+ * - Returns exact D1 `changes` counts and `verified` flag for immediate Mini App confirmation.
  */
 export async function upsertDeviceAndVerifyUser(
   db: D1Database,
   params: {
     userId: number;
+    ownerId?: number;
     deviceHash: string;
     signalsJson: string;
     signals?: Record<string, unknown>;
@@ -991,46 +1133,101 @@ export async function upsertDeviceAndVerifyUser(
   }
 ): Promise<{
   ok: boolean;
+  verified: boolean;
   status: 'verified' | 'flagged_clone' | 'banned_device';
   reason?: string;
   emulatorReasons: string[];
   tokenMatchedClone: boolean;
+  ownerExempt: boolean;
   accountCount: number;
   isCluster: boolean;
   isBannedDevice: boolean;
   deviceVerifiedSet: boolean;
+  deviceChanges: number;
+  userChanges: number;
+  changes: number;
 }> {
   await ensureSchema(db);
-  const strictMode = params.strictMode !== false;
-  const user = await getUser(db, params.userId);
-  if (!user) {
+  const userId = normalizeUserId(params.userId);
+  const ownerId = normalizeUserId(params.ownerId) ?? LOCKED_OWNER_ID;
+  if (!userId) {
     return {
       ok: false,
+      verified: false,
       status: 'banned_device',
-      reason: 'User account not initialized. Send /start in the bot first.',
+      reason: 'invalid_user_id',
       emulatorReasons: [],
       tokenMatchedClone: false,
+      ownerExempt: false,
       accountCount: 0,
       isCluster: false,
       isBannedDevice: false,
       deviceVerifiedSet: false,
+      deviceChanges: 0,
+      userChanges: 0,
+      changes: 0,
     };
   }
-  if (user.is_banned === 1) {
+
+  const isOwner = userId === ownerId;
+  const strictMode = params.strictMode !== false;
+
+  // Ensure user row exists atomically so Mini App opened before /start always succeeds
+  let user = await getUser(db, userId);
+  if (!user) {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO users (
+           user_id, balance, total_earned, total_withdrawn, referral_count,
+           channel_verified, device_verified, device_verified_at,
+           signup_credited, refer_credited, is_banned,
+           created_at, last_seen_at, updated_at
+         ) VALUES (?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, unixepoch(), unixepoch(), unixepoch())`
+      )
+      .bind(userId)
+      .run();
+    user = await getUser(db, userId);
+  }
+
+  if (!user) {
     return {
       ok: false,
+      verified: false,
+      status: 'banned_device',
+      reason: 'user_init_failed',
+      emulatorReasons: [],
+      tokenMatchedClone: false,
+      ownerExempt: isOwner,
+      accountCount: 0,
+      isCluster: false,
+      isBannedDevice: false,
+      deviceVerifiedSet: false,
+      deviceChanges: 0,
+      userChanges: 0,
+      changes: 0,
+    };
+  }
+
+  if (!isOwner && user.is_banned === 1) {
+    return {
+      ok: false,
+      verified: false,
       status: 'banned_device',
       reason: 'Account is suspended.',
       emulatorReasons: [],
       tokenMatchedClone: false,
+      ownerExempt: false,
       accountCount: 0,
       isCluster: false,
       isBannedDevice: false,
       deviceVerifiedSet: false,
+      deviceChanges: 0,
+      userChanges: 0,
+      changes: 0,
     };
   }
 
-  const emulatorReasons = detectEmulatorSignals(params.signals);
+  const emulatorReasons = isOwner ? [] : detectEmulatorSignals(params.signals);
   const persistenceToken = String(params.signals?.persistenceToken || '').trim();
 
   // Check exact device_hash match
@@ -1039,9 +1236,29 @@ export async function upsertDeviceAndVerifyUser(
     .bind(params.deviceHash)
     .first<DeviceRow>();
 
-  // Cross-check persistence_token inside recent signals_json to catch spoofed canvas/UA clones
+  // Helper to parse linked_uids cleanly
+  const parseLinkedUids = (raw: string | undefined, fallbackUid: number): number[] => {
+    try {
+      const parsed = JSON.parse(raw || '[]');
+      if (Array.isArray(parsed)) {
+        return Array.from(
+          new Set(
+            parsed
+              .map((v) => normalizeUserId(v))
+              .filter((v): v is number => v !== null)
+          )
+        );
+      }
+    } catch {
+      // fallback below
+    }
+    const fb = normalizeUserId(fallbackUid);
+    return fb ? [fb] : [];
+  };
+
+  // Cross-check persistenceToken inside signals_json (ignore OWNER_ID so owner accounts never self-flag)
   let tokenMatchedClone = false;
-  if (persistenceToken.length >= 16) {
+  if (!isOwner && persistenceToken.length >= 16) {
     const tokenRows = await db
       .prepare(
         `SELECT * FROM devices
@@ -1053,30 +1270,27 @@ export async function upsertDeviceAndVerifyUser(
       .all<DeviceRow>();
 
     for (const row of tokenRows.results || []) {
-      let rowUids: number[] = [];
-      try {
-        const parsed = JSON.parse(row.linked_uids);
-        if (Array.isArray(parsed)) rowUids = parsed.map(Number).filter(Number.isFinite);
-      } catch {
-        rowUids = [row.first_uid];
-      }
-      const otherUidPresent = rowUids.some((id) => id !== params.userId);
-      if (otherUidPresent) {
+      const rowUids = parseLinkedUids(row.linked_uids, row.first_uid);
+      const otherNonOwnerUid = rowUids.some((id) => id !== userId && id !== ownerId);
+      if (otherNonOwnerUid) {
         tokenMatchedClone = true;
-        if (!existingDevice) {
-          existingDevice = row;
-        }
+        if (!existingDevice) existingDevice = row;
         if (Number(row.is_banned) === 1) {
           return {
             ok: false,
+            verified: false,
             status: 'banned_device',
             reason: 'This device has been permanently blocked for multi-account abuse.',
             emulatorReasons,
             tokenMatchedClone: true,
-            accountCount: row.account_count,
+            ownerExempt: false,
+            accountCount: rowUids.length,
             isCluster: true,
             isBannedDevice: true,
             deviceVerifiedSet: false,
+            deviceChanges: 0,
+            userChanges: 0,
+            changes: 0,
           };
         }
         break;
@@ -1084,130 +1298,172 @@ export async function upsertDeviceAndVerifyUser(
     }
   }
 
-  if (existingDevice && Number(existingDevice.is_banned) === 1) {
+  // Non-owner banned device gate (OWNER_ID is always exempt)
+  if (!isOwner && existingDevice && Number(existingDevice.is_banned) === 1) {
+    const existingUids = parseLinkedUids(existingDevice.linked_uids, existingDevice.first_uid);
     return {
       ok: false,
+      verified: false,
       status: 'banned_device',
       reason: 'This device has been permanently blocked for multi-account abuse.',
       emulatorReasons,
       tokenMatchedClone,
-      accountCount: existingDevice.account_count,
-      isCluster: existingDevice.account_count > 1,
+      ownerExempt: false,
+      accountCount: existingUids.length,
+      isCluster: existingUids.length > 1,
       isBannedDevice: true,
       deviceVerifiedSet: false,
+      deviceChanges: 0,
+      userChanges: 0,
+      changes: 0,
     };
   }
 
-  let linkedUids: number[] = [];
-  if (existingDevice) {
-    try {
-      const parsed = JSON.parse(existingDevice.linked_uids);
-      if (Array.isArray(parsed)) {
-        linkedUids = parsed.map(Number).filter((n) => Number.isFinite(n));
-      }
-    } catch {
-      linkedUids = [existingDevice.first_uid];
-    }
-    if (!linkedUids.includes(params.userId)) {
-      linkedUids.push(params.userId);
-    }
-  } else {
-    linkedUids = [params.userId];
+  const linkedUids = existingDevice
+    ? parseLinkedUids(existingDevice.linked_uids, existingDevice.first_uid)
+    : [];
+  if (!linkedUids.includes(userId)) {
+    linkedUids.push(userId);
   }
 
+  // Compute non-owner collision count so OWNER_ID sharing a device never flags anyone
+  const nonOwnerUids = linkedUids.filter((id) => id !== ownerId);
+  const ownerOwnsDevice = linkedUids.includes(ownerId) || existingDevice?.first_uid === ownerId;
   const accountCount = linkedUids.length;
-  const isCluster = accountCount > 1 || tokenMatchedClone;
-  const isFlaggedClone = isCluster || emulatorReasons.length > 0;
-  const isFlaggedVal = isFlaggedClone ? 1 : existingDevice?.is_flagged ? 1 : 0;
+  const isCluster = !isOwner && (nonOwnerUids.length > 1 || tokenMatchedClone);
+  const isFlaggedClone = !isOwner && (isCluster || emulatorReasons.length > 0);
+  const isFlaggedVal = isOwner || ownerOwnsDevice && nonOwnerUids.length <= 1
+    ? 0
+    : isFlaggedClone
+      ? 1
+      : existingDevice?.is_flagged
+        ? 1
+        : 0;
+  const isBannedVal = isOwner ? 0 : Number(existingDevice?.is_banned ?? 0);
 
-  if (existingDevice && existingDevice.device_hash === params.deviceHash) {
-    await db
-      .prepare(
-        `UPDATE devices
-         SET account_count = ?,
-             linked_uids = ?,
-             is_flagged = ?,
-             signals_json = ?,
-             last_seen_at = unixepoch()
-         WHERE device_hash = ?`
-      )
-      .bind(
-        accountCount,
-        JSON.stringify(linkedUids),
-        isFlaggedVal,
-        params.signalsJson,
-        params.deviceHash
-      )
-      .run();
-  } else {
-    await db
-      .prepare(
-        `INSERT INTO devices (
-           device_hash, first_uid, account_count, linked_uids,
-           is_flagged, is_banned, signals_json, last_seen_at, created_at
-         ) VALUES (?, ?, ?, ?, ?, 0, ?, unixepoch(), unixepoch())
-         ON CONFLICT(device_hash) DO UPDATE SET
-           account_count = excluded.account_count,
-           linked_uids = excluded.linked_uids,
-           is_flagged = MAX(devices.is_flagged, excluded.is_flagged),
-           signals_json = excluded.signals_json,
-           last_seen_at = unixepoch()`
-      )
-      .bind(
-        params.deviceHash,
-        existingDevice?.first_uid ?? params.userId,
-        accountCount,
-        JSON.stringify(linkedUids),
-        isFlaggedVal,
-        params.signalsJson
-      )
-      .run();
-  }
+  const deviceStmt =
+    existingDevice && existingDevice.device_hash === params.deviceHash
+      ? db
+          .prepare(
+            `UPDATE devices
+             SET account_count = ?,
+                 linked_uids = ?,
+                 is_flagged = ?,
+                 is_banned = ?,
+                 signals_json = ?,
+                 last_seen_at = unixepoch()
+             WHERE device_hash = ?`
+          )
+          .bind(
+            accountCount,
+            JSON.stringify(linkedUids),
+            isFlaggedVal,
+            isBannedVal,
+            params.signalsJson,
+            params.deviceHash
+          )
+      : db
+          .prepare(
+            `INSERT INTO devices (
+               device_hash, first_uid, account_count, linked_uids,
+               is_flagged, is_banned, signals_json, last_seen_at, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch())
+             ON CONFLICT(device_hash) DO UPDATE SET
+               account_count = excluded.account_count,
+               linked_uids = excluded.linked_uids,
+               is_flagged = CASE WHEN ? = 1 THEN 0 ELSE MAX(devices.is_flagged, excluded.is_flagged) END,
+               is_banned = CASE WHEN ? = 1 THEN 0 ELSE devices.is_banned END,
+               signals_json = excluded.signals_json,
+               last_seen_at = unixepoch()`
+          )
+          .bind(
+            params.deviceHash,
+            isOwner ? ownerId : existingDevice?.first_uid ?? userId,
+            accountCount,
+            JSON.stringify(linkedUids),
+            isFlaggedVal,
+            isBannedVal,
+            params.signalsJson,
+            isOwner ? 1 : 0,
+            isOwner ? 1 : 0
+          );
 
-  // Strictly block payout-eligible verification for duplicate/emulated devices when strictMode is ON.
-  // Original legitimate owner (first_uid) on a clean device always gets device_verified = 1.
-  const isOriginalOwner = !existingDevice || existingDevice.first_uid === params.userId;
+  const isOriginalOwner =
+    !existingDevice || existingDevice.first_uid === userId || nonOwnerUids[0] === userId;
   const shouldSetDeviceVerified =
-    !isFlaggedClone || (!strictMode && !isCluster) || (isOriginalOwner && emulatorReasons.length === 0);
+    isOwner ||
+    !isFlaggedClone ||
+    (!strictMode && !isCluster) ||
+    (isOriginalOwner && emulatorReasons.length === 0);
 
-  await db
+  const userStmt = db
     .prepare(
       `UPDATE users
        SET device_verified = ?,
+           device_verified_at = CASE WHEN ? = 1 THEN unixepoch() ELSE 0 END,
            device_hash = ?,
-           last_seen_at = unixepoch(),
-           updated_at = unixepoch()
+           updated_at = unixepoch(),
+           last_seen_at = unixepoch()
        WHERE user_id = ?`
     )
-    .bind(shouldSetDeviceVerified ? 1 : 0, params.deviceHash, params.userId)
-    .run();
+    .bind(
+      shouldSetDeviceVerified ? 1 : 0,
+      shouldSetDeviceVerified ? 1 : 0,
+      params.deviceHash,
+      userId
+    );
+
+  // Atomic batch write: both `devices` AND `users` update together
+  const batchRes = await db.batch([deviceStmt, userStmt]);
+  const deviceChanges = Number(batchRes[0]?.meta?.changes ?? 0);
+  const userChanges = Number(batchRes[1]?.meta?.changes ?? 0);
+  const totalChanges = deviceChanges + userChanges;
+
+  if (shouldSetDeviceVerified && userChanges === 0) {
+    console.warn('[verify-device] db_update_zero_rows', {
+      userId,
+      deviceHashPrefix: params.deviceHash.slice(0, 12),
+      deviceChanges,
+      userChanges,
+    });
+  }
 
   if (isFlaggedClone && !shouldSetDeviceVerified) {
     return {
       ok: false,
+      verified: false,
       status: 'flagged_clone',
       reason:
         emulatorReasons.length > 0
           ? `Suspicious emulator/headless environment detected (${emulatorReasons[0]}). Verification blocked by Device Shield.`
-          : `Duplicate device detected (${accountCount} accounts linked). Multi-account abuse is strictly blocked.`,
+          : `Duplicate device detected (${nonOwnerUids.length} accounts linked). Multi-account abuse is strictly blocked.`,
       emulatorReasons,
       tokenMatchedClone,
+      ownerExempt: false,
       accountCount,
       isCluster,
       isBannedDevice: false,
       deviceVerifiedSet: false,
+      deviceChanges,
+      userChanges,
+      changes: totalChanges,
     };
   }
 
   return {
     ok: true,
+    verified: shouldSetDeviceVerified,
     status: isFlaggedClone ? 'flagged_clone' : 'verified',
     emulatorReasons,
     tokenMatchedClone,
+    ownerExempt: isOwner,
     accountCount,
     isCluster,
     isBannedDevice: false,
     deviceVerifiedSet: shouldSetDeviceVerified,
+    deviceChanges,
+    userChanges,
+    changes: totalChanges,
   };
 }
 

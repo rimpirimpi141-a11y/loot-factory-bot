@@ -8,6 +8,7 @@ export interface Env {
   FORCE_CHANNELS?: string;
   VERIFY_APP_URL?: string;
   WEBHOOK_SECRET?: string;
+  ALLOW_DEV_UID_FALLBACK?: string;
 }
 
 export const LOCKED_OWNER_ID = 8838351233;
@@ -127,6 +128,7 @@ export interface BotSettings {
   maintenance: boolean;
   verify_required: boolean;
   strict_device_mode: boolean;
+  require_reverify_epoch: number;
   logs_enabled: boolean;
   logs_channel_id: string;
   strict_force_join: boolean;
@@ -144,6 +146,7 @@ export interface UserRow {
   upi_id: string | null;
   channel_verified: number;
   device_verified: number;
+  device_verified_at: number;
   signup_credited: number;
   refer_credited: number;
   device_hash: string | null;

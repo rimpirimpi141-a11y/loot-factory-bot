@@ -1,10 +1,13 @@
 import {
   createWithdrawalRequest,
+  ensureOwnerUnflagged,
   ensureUser,
   getActiveForceChannels,
   getOwnerId,
   getSettings,
   getUser,
+  isUserDeviceVerificationValid,
+  normalizeUserId,
   redeemGiftCode,
   setPendingAction,
   tryCreditVerificationRewards,
@@ -83,6 +86,56 @@ export async function syncChannelVerification(
 }
 
 /**
+ * Always reads fresh D1 state and enforces `require_reverify_epoch` for non-owners.
+ * OWNER_ID (8838351233) is always exempt and kept verified/unflagged.
+ */
+async function syncAndCheckDeviceVerification(
+  env: Env,
+  userId: number,
+  settings: Awaited<ReturnType<typeof getSettings>>
+): Promise<{ user: UserRow; deviceValid: boolean; reverifyRequired: boolean }> {
+  const ownerId = getOwnerId(env);
+  if (userId === ownerId) {
+    await ensureOwnerUnflagged(env.DB, ownerId);
+    const ownerUser = await getUser(env.DB, userId);
+    if (ownerUser) {
+      return {
+        user: { ...ownerUser, device_verified: 1 },
+        deviceValid: true,
+        reverifyRequired: false,
+      };
+    }
+  }
+
+  const freshUser = await getUser(env.DB, userId);
+  if (!freshUser) {
+    throw new Error('User not found during verification check');
+  }
+
+  const deviceValid = isUserDeviceVerificationValid(freshUser, settings, ownerId);
+  const reverifyRequired = freshUser.device_verified === 1 && !deviceValid;
+
+  if (reverifyRequired) {
+    await env.DB.prepare(
+      `UPDATE users
+       SET device_verified = 0,
+           updated_at = unixepoch()
+       WHERE user_id = ? AND user_id != ?`
+    )
+      .bind(userId, ownerId)
+      .run();
+    const updatedAfter = await getUser(env.DB, userId);
+    return {
+      user: updatedAfter || { ...freshUser, device_verified: 0 },
+      deviceValid: false,
+      reverifyRequired: true,
+    };
+  }
+
+  return { user: freshUser, deviceValid, reverifyRequired: false };
+}
+
+/**
  * /start Live 3-Frame Emoji-Only Animation + High-Craft Welcome Card + Bot API 9.4 Keyboard
  */
 export async function handleStartCommand(
@@ -93,12 +146,14 @@ export async function handleStartCommand(
 ): Promise<void> {
   const from = msg.from;
   if (!from) return;
+  const userId = normalizeUserId(from.id);
+  if (!userId) return;
 
   const referredBy =
-    startArg && /^\d+$/.test(startArg.trim()) ? Number(startArg.trim()) : null;
+    startArg && /^\d+$/.test(startArg.trim()) ? normalizeUserId(startArg.trim()) : null;
 
   const { user, isNew } = await ensureUser(env.DB, {
-    userId: from.id,
+    userId,
     username: from.username || null,
     firstName: from.first_name || null,
     referredBy,
@@ -136,12 +191,12 @@ export async function handleStartCommand(
     }
   }
 
-  const sync = await syncChannelVerification(env, user);
-  const refreshed = (await getUser(env.DB, user.user_id)) || user;
-  const rewards = await tryCreditVerificationRewards(env.DB, env, user.user_id);
-  const finalUser = (await getUser(env.DB, user.user_id)) || refreshed;
   const settings = await getSettings(env.DB, env);
   const ownerId = getOwnerId(env);
+  const sync = await syncChannelVerification(env, user);
+  const devCheck = await syncAndCheckDeviceVerification(env, user.user_id, settings);
+  const rewards = await tryCreditVerificationRewards(env.DB, env, user.user_id);
+  const finalUser = (await getUser(env.DB, user.user_id)) || devCheck.user;
 
   if (isNew) {
     await sendPublicLog(
@@ -215,9 +270,11 @@ export async function handleUserTextAction(
   const from = msg.from;
   const text = (msg.text || '').trim();
   if (!from || !text) return false;
+  const userId = normalizeUserId(from.id);
+  if (!userId) return false;
 
   const { user } = await ensureUser(env.DB, {
-    userId: from.id,
+    userId,
     username: from.username || null,
     firstName: from.first_name || null,
   });
@@ -299,11 +356,14 @@ export async function handleUserTextAction(
       await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Pehle apna UPI ID save karo.');
       return true;
     }
-    if (user.channel_verified !== 1 || user.device_verified !== 1) {
+    const devCheckWd = await syncAndCheckDeviceVerification(env, user.user_id, settings);
+    if (devCheckWd.user.channel_verified !== 1 || !devCheckWd.deviceValid) {
       await sendMessage(
         env.BOT_TOKEN,
         msg.chat.id,
-        '🔒 Withdrawal ke liye Channel + Device Verification complete hona zaroori hai.'
+        devCheckWd.reverifyRequired
+          ? '🔄 Security update: Withdrawal ke liye Device Shield dobara verify karna zaroori hai.'
+          : '🔒 Withdrawal ke liye Channel + Device Verification complete hona zaroori hai.'
       );
       return true;
     }
@@ -371,19 +431,23 @@ export async function handleUserTextAction(
     }
 
     case 'Bonus': {
-      if (user.channel_verified !== 1 || user.device_verified !== 1) {
-        const verifyUrl = resolveVerifyUrl(env, origin, user.user_id);
+      const devCheckBonus = await syncAndCheckDeviceVerification(env, user.user_id, settings);
+      const freshBonusUser = devCheckBonus.user;
+      if (freshBonusUser.channel_verified !== 1 || !devCheckBonus.deviceValid) {
+        const verifyUrl = resolveVerifyUrl(env, origin, freshBonusUser.user_id);
         const channels = await getActiveForceChannels(env.DB, env);
         await sendMessage(
           env.BOT_TOKEN,
           msg.chat.id,
-          `🔒 <b>𝐃𝐚𝐢𝐥𝐲 𝐁𝐨𝐧𝐮𝐬 𝐋𝐨𝐜𝐤𝐞𝐝!</b>\n\n<i>Pehle Channel + Device Shield Mini App complete karo, phir rozana free bonus claim karo:</i>`,
+          devCheckBonus.reverifyRequired
+            ? `♻️ <b>𝐑𝐞-𝐕𝐞𝐫𝐢𝐟𝐢𝐜𝐚𝐭𝐢𝐨𝐧 𝐑𝐞𝐪𝐮𝐢𝐫𝐞𝐝!</b>\n\n<i>Security Shield update hua hai — Daily Bonus claim karne ke liye Device Shield ek baar dobara verify karein:</i>`
+            : `🔒 <b>𝐃𝐚𝐢𝐥𝐲 𝐁𝐨𝐧𝐮𝐬 𝐋𝐨𝐜𝐤𝐞𝐝!</b>\n\n<i>Pehle Channel + Device Shield Mini App complete karo, phir rozana free bonus claim karo:</i>`,
           {
             reply_markup: buildVerifyGateInlineKeyboard(
               channels,
               verifyUrl,
-              user.channel_verified === 1,
-              user.device_verified === 1
+              freshBonusUser.channel_verified === 1,
+              devCheckBonus.deviceValid
             ),
           }
         );
@@ -495,9 +559,10 @@ export async function handleUserTextAction(
 
     case 'Verify': {
       const sync = await syncChannelVerification(env, user);
-      const refreshed = (await getUser(env.DB, user.user_id)) || user;
+      const devCheckVerify = await syncAndCheckDeviceVerification(env, user.user_id, settings);
       const rewards = await tryCreditVerificationRewards(env.DB, env, user.user_id);
-      const finalUser = (await getUser(env.DB, user.user_id)) || refreshed;
+      const finalUser = (await getUser(env.DB, user.user_id)) || devCheckVerify.user;
+      const effectiveDeviceOk = devCheckVerify.deviceValid;
       const verifyUrl = resolveVerifyUrl(env, origin, finalUser.user_id);
 
       let textOut =
@@ -505,13 +570,15 @@ export async function handleUserTextAction(
         `<blockquote>` +
         `🆔 <b>UID:</b> <code>${finalUser.user_id}</code>\n` +
         `📢 <b>Channel Join:</b> ${finalUser.channel_verified ? '✅ Cleared' : '⏳ Not Joined'}\n` +
-        `🔐 <b>Device Shield:</b> ${finalUser.device_verified ? '✅ Verified' : '🛡️ Mini App Pending'}\n` +
+        `🔐 <b>Device Shield:</b> ${effectiveDeviceOk ? '✅ Verified' : devCheckVerify.reverifyRequired ? '♻️ Re-Verify Required' : '🛡️ Mini App Pending'}\n` +
         `🔑 <b>Device Hash:</b> ${finalUser.device_hash ? `<code>${finalUser.device_hash}</code>` : '<i>Not linked yet</i>'}` +
         `</blockquote>`;
 
       if (rewards.signupCreditedNow) {
         textOut += `\n\n🎉 <b>𝐁𝐎𝐎𝐌! ₹${rewards.signupAmount} Signup Bonus credited!</b>`;
-      } else if (finalUser.channel_verified !== 1 || finalUser.device_verified !== 1) {
+      } else if (devCheckVerify.reverifyRequired) {
+        textOut += `\n\n<i>Security update: Please re-run Device Shield once to stay verified.</i>`;
+      } else if (finalUser.channel_verified !== 1 || !effectiveDeviceOk) {
         textOut += `\n\n<i>Note: Device verification sirf Telegram Mini App button ke andar hi open hoga.</i>`;
       }
 
@@ -520,7 +587,7 @@ export async function handleUserTextAction(
           sync.channels,
           verifyUrl,
           finalUser.channel_verified === 1,
-          finalUser.device_verified === 1
+          effectiveDeviceOk
         ),
       });
       return true;
@@ -539,7 +606,8 @@ export async function handleUserCallback(
   const data = cb.data || '';
   if (!data.startsWith('user:')) return false;
 
-  const userId = cb.from.id;
+  const userId = normalizeUserId(cb.from.id);
+  if (!userId) return false;
   const chatId = cb.message?.chat.id || userId;
   const msgId = cb.message?.message_id;
 
@@ -550,10 +618,12 @@ export async function handleUserCallback(
   }
 
   if (data === 'user:check_channels' || data === 'user:refresh_status') {
-    const sync = await syncChannelVerification(env, user);
-    const rewards = await tryCreditVerificationRewards(env.DB, env, userId);
-    const updated = (await getUser(env.DB, userId)) || user;
     const settings = await getSettings(env.DB, env);
+    const sync = await syncChannelVerification(env, user);
+    const devCheckRefresh = await syncAndCheckDeviceVerification(env, userId, settings);
+    const rewards = await tryCreditVerificationRewards(env.DB, env, userId);
+    const updated = (await getUser(env.DB, userId)) || devCheckRefresh.user;
+    const effectiveDeviceOk = devCheckRefresh.deviceValid;
     const verifyUrl = resolveVerifyUrl(env, origin, userId);
 
     if (rewards.referCreditedNow && rewards.referrerId) {
@@ -573,11 +643,13 @@ export async function handleUserCallback(
       ? `Abhi ${sync.missingCount} channel join karna baaki hai!`
       : rewards.signupCreditedNow
         ? `🎉 Verified! ₹${rewards.signupAmount} Signup Bonus credited!`
-        : updated.device_verified === 1
-          ? '✅ Both Channel & Device Shield verified!'
-          : '✅ Channels joined! Ab Device Shield Mini App launch karein.';
+        : devCheckRefresh.reverifyRequired
+          ? '♻️ Please re-verify Device Shield once to stay active.'
+          : effectiveDeviceOk
+            ? '✅ Both Channel & Device Shield verified!'
+            : '✅ Channels joined! Ab Device Shield Mini App launch karein.';
 
-    await answerCallbackQuery(env.BOT_TOKEN, cb.id, alertText, !sync.allJoined);
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id, alertText, !sync.allJoined || devCheckRefresh.reverifyRequired);
 
     if (msgId) {
       await editMessageText(
@@ -587,7 +659,7 @@ export async function handleUserCallback(
         `🛡️ <b>𝐕𝐞𝐫𝐢𝐟𝐢𝐜𝐚𝐭𝐢𝐨𝐧 𝐆𝐚𝐭𝐞</b>\n\n` +
           `<blockquote>` +
           `1️⃣ <b>Channel Join:</b> ${updated.channel_verified ? '✅ Cleared' : '⏳ Pending'}\n` +
-          `2️⃣ <b>Device Shield:</b> ${updated.device_verified ? '✅ Cleared' : '🛡️ Mini App Pending'}` +
+          `2️⃣ <b>Device Shield:</b> ${effectiveDeviceOk ? '✅ Cleared' : devCheckRefresh.reverifyRequired ? '♻️ Re-Verify Required' : '🛡️ Mini App Pending'}` +
           `</blockquote>\n\n` +
           (rewards.signupCreditedNow
             ? `🎉 <b>₹${rewards.signupAmount} Signup Bonus</b> credited to your wallet!`
@@ -597,7 +669,7 @@ export async function handleUserCallback(
             sync.channels,
             verifyUrl,
             updated.channel_verified === 1,
-            updated.device_verified === 1
+            effectiveDeviceOk
           ),
         }
       );

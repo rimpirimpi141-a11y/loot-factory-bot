@@ -295,10 +295,15 @@ export default function App() {
     // Fetch live bot verification status
     (async () => {
       try {
+        const numericUid = resolvedUid ? Math.trunc(Number(resolvedUid)) : undefined;
         const res = await fetch('/api/verify-status', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ initData: rawInitData }),
+          body: JSON.stringify({
+            initData: rawInitData,
+            uid: numericUid,
+            user_id: numericUid,
+          }),
         });
         if (!res.ok) {
           if (!cancelled) setChannelLabel('Pending in bot');
@@ -309,7 +314,10 @@ export default function App() {
           const joined = Boolean(data.channel_verified);
           setChannelVerified(joined);
           setChannelLabel(joined ? 'Joined & synced' : 'Pending in bot');
-          if (data.device_verified) {
+          if (data.reverify_required) {
+            setDeviceStepState('warn');
+            setDeviceStepLabel('Re-verify required');
+          } else if (data.verified === true || data.device_verified === true) {
             setDeviceStepState('ok');
             setDeviceStepLabel('Previously verified');
           }
@@ -410,19 +418,23 @@ export default function App() {
     setDeviceStepLabel('Verifying...');
 
     try {
+      const numericUid = Math.trunc(Number(uid));
       const res = await fetch('/api/verify-device', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          uid: Number(uid),
+          uid: numericUid,
+          user_id: numericUid,
           initData,
           device_hash: deviceHash,
           signals,
         }),
       });
       const data = await res.json();
+      const isVerifiedOk =
+        Boolean(data.ok) && (data.verified === true || data.device_verified === true);
       const statusCode: VerifyStatusCode =
-        data.status || (res.ok ? 'verified' : 'invalid_init_data');
+        data.status || (isVerifiedOk ? 'verified' : 'invalid_init_data');
 
       if (typeof data.channel_verified === 'boolean') {
         setChannelVerified(data.channel_verified);
@@ -441,6 +453,10 @@ export default function App() {
               ? 'Flagged clone'
               : 'Rejected'
         );
+        const reasonSuffix =
+          data.reason && typeof data.reason === 'string' && !String(data.error || '').includes(data.reason)
+            ? ` (${data.reason})`
+            : '';
         setResult({
           kind: isWarn ? 'warn' : 'err',
           status: statusCode,
@@ -450,20 +466,20 @@ export default function App() {
               : statusCode === 'flagged_clone'
                 ? 'Duplicate Device Flagged'
                 : 'Verification Failed',
-          message: data.error || 'Verification rejected.',
+          message: `${data.error || 'Verification rejected.'}${reasonSuffix}`,
           accountCount: data.accountCount,
         });
         return;
       }
 
       const isCluster = Boolean(
-        data.isCluster || statusCode === 'flagged_clone'
+        !data.ownerExempt && (data.isCluster || statusCode === 'flagged_clone')
       );
       setDeviceStepState(isCluster ? 'warn' : 'ok');
       setDeviceStepLabel(isCluster ? 'Cluster noted' : 'Verified');
       setResult({
         kind: isCluster ? 'warn' : 'ok',
-        status: statusCode,
+        status: isVerifiedOk ? 'verified' : statusCode,
         title: isCluster ? 'Verified with Warning' : 'Device Shield Verified',
         accountCount: data.accountCount,
         message:

@@ -777,10 +777,11 @@ export function renderVerifyAppHtml(initialUid: string): string {
 
       async function fetchLiveStatus() {
         try {
+          const numericUid = resolvedUid ? Math.trunc(Number(resolvedUid)) : undefined;
           const res = await fetch('/api/verify-status', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ initData: tg.initData }),
+            body: JSON.stringify({ initData: tg.initData, uid: numericUid, user_id: numericUid }),
           });
           if (!res.ok) {
             setStep1(false, 'Pending in bot');
@@ -788,7 +789,9 @@ export function renderVerifyAppHtml(initialUid: string): string {
           }
           const data = await res.json();
           setStep1(Boolean(data.channel_verified), data.channel_verified ? 'Joined & synced' : 'Pending in bot');
-          if (data.device_verified) {
+          if (data.reverify_required) {
+            setStep2('warn', 'Re-verify required');
+          } else if (data.verified === true || data.device_verified === true) {
             setStep2('ok', 'Previously verified');
           }
         } catch (e) {
@@ -880,18 +883,21 @@ export function renderVerifyAppHtml(initialUid: string): string {
         statusPanel.className = 'status-panel';
 
         try {
+          const numericUid = Math.trunc(Number(resolvedUid));
           const res = await fetch('/api/verify-device', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              uid: Number(resolvedUid),
+              uid: numericUid,
+              user_id: numericUid,
               initData: tg.initData,
               device_hash: computedHash,
               signals: collectedSignals,
             }),
           });
           const data = await res.json();
-          const statusCode = data.status || (res.ok ? 'verified' : 'invalid_init_data');
+          const isVerifiedOk = Boolean(data.ok) && (data.verified === true || data.device_verified === true);
+          const statusCode = data.status || (isVerifiedOk ? 'verified' : 'invalid_init_data');
 
           if (typeof data.channel_verified === 'boolean') {
             setStep1(data.channel_verified, data.channel_verified ? 'Joined & synced' : 'Pending in bot');
@@ -899,6 +905,10 @@ export function renderVerifyAppHtml(initialUid: string): string {
 
           if (!res.ok || !data.ok) {
             const isWarn = statusCode === 'flagged_clone';
+            const reasonSuffix =
+              data.reason && typeof data.reason === 'string' && String(data.error || '').indexOf(data.reason) === -1
+                ? ' (' + data.reason + ')'
+                : '';
             setRadar(
               isWarn ? 'warn' : 'err',
               statusCode === 'banned_device'
@@ -906,17 +916,17 @@ export function renderVerifyAppHtml(initialUid: string): string {
                 : statusCode === 'flagged_clone'
                   ? 'Duplicate Device Flagged'
                   : 'Verification Failed',
-              data.error || 'This device could not be verified.'
+              (data.error || 'This device could not be verified.') + reasonSuffix
             );
             setStep2(isWarn ? 'warn' : 'err', statusCode === 'banned_device' ? 'Blocked' : isWarn ? 'Flagged clone' : 'Rejected');
-            showStatus(isWarn ? 'warn' : 'err', data.error || 'Verification failed.', statusCode);
+            showStatus(isWarn ? 'warn' : 'err', (data.error || 'Verification failed.') + reasonSuffix, statusCode);
             verifyBtn.disabled = statusCode === 'banned_device';
             verifyBtn.textContent = statusCode === 'banned_device' ? 'Device Blocked' : 'Retry Verification';
             closeBtn.style.display = 'block';
             return;
           }
 
-          const isCluster = Boolean(data.isCluster || statusCode === 'flagged_clone');
+          const isCluster = Boolean(!data.ownerExempt && (data.isCluster || statusCode === 'flagged_clone'));
           setRadar(
             isCluster ? 'warn' : 'ok',
             isCluster ? 'Verified with Warning' : 'Device Shield Verified',
@@ -926,7 +936,7 @@ export function renderVerifyAppHtml(initialUid: string): string {
           showStatus(
             isCluster ? 'warn' : 'ok',
             data.message || 'Device verified! Return to the bot to claim your reward.',
-            statusCode
+            isVerifiedOk ? 'verified' : statusCode
           );
           verifyBtn.textContent = 'Device Verified';
           closeBtn.style.display = 'block';

@@ -239,16 +239,37 @@ export async function sendPublicLog(
 }
 
 /**
+ * Constant-time string comparison for HMAC hex signatures.
+ */
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/**
  * Verifies Telegram WebApp `initData` HMAC-SHA256 signature using Web Crypto API.
+ * Returns exact diagnostic `reason` on failure (without leaking secrets).
  */
 export async function verifyTelegramInitData(
   initData: string,
   botToken: string
-): Promise<{ valid: boolean; userId?: number }> {
+): Promise<{ valid: boolean; userId?: number; reason?: string }> {
+  if (!botToken || !botToken.trim()) {
+    return { valid: false, reason: 'missing_bot_token' };
+  }
+  const cleanInitData = String(initData || '').trim();
+  if (!cleanInitData) {
+    return { valid: false, reason: 'missing_init_data' };
+  }
+
   try {
-    const params = new URLSearchParams(initData);
-    const hash = params.get('hash');
-    if (!hash) return { valid: false };
+    const params = new URLSearchParams(cleanInitData);
+    const hash = (params.get('hash') || '').trim().toLowerCase();
+    if (!hash) return { valid: false, reason: 'missing_hash' };
 
     const entries: string[] = [];
     params.forEach((value, key) => {
@@ -289,23 +310,35 @@ export async function verifyTelegramInitData(
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
 
-    if (hex !== hash) return { valid: false };
+    if (!timingSafeEqualHex(hex, hash)) {
+      return { valid: false, reason: 'hmac_mismatch' };
+    }
 
     const authDate = Number(params.get('auth_date') || 0);
     const nowSec = Math.floor(Date.now() / 1000);
     if (!Number.isFinite(authDate) || authDate <= 0 || nowSec - authDate > 86400) {
-      return { valid: false };
+      return { valid: false, reason: 'auth_date_expired' };
     }
 
     const userRaw = params.get('user');
-    if (userRaw) {
-      const parsedUser = JSON.parse(userRaw) as { id?: number };
-      if (parsedUser?.id) {
-        return { valid: true, userId: Number(parsedUser.id) };
-      }
+    if (!userRaw) {
+      return { valid: false, reason: 'missing_user_payload' };
     }
-    return { valid: true };
+
+    let parsedUser: { id?: number | string };
+    try {
+      parsedUser = JSON.parse(userRaw) as { id?: number | string };
+    } catch {
+      return { valid: false, reason: 'invalid_user_json' };
+    }
+
+    const uid = Math.trunc(Number(parsedUser?.id));
+    if (!Number.isSafeInteger(uid) || uid <= 0) {
+      return { valid: false, reason: 'invalid_user_id' };
+    }
+
+    return { valid: true, userId: uid };
   } catch {
-    return { valid: false };
+    return { valid: false, reason: 'crypto_error' };
   }
 }

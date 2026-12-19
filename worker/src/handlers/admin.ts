@@ -1,6 +1,7 @@
 import {
   approveWithdrawal,
   ensureSchema,
+  forceReverifyAllNonOwners,
   getActiveBroadcastJob,
   getActiveForceChannels,
   getActiveGiftCodesSafe,
@@ -1070,7 +1071,12 @@ export async function handleAdminCallback(
   }
 
   // 9. Device Clusters & Strict Device Shield Controls
-  if (data.startsWith('adm:clusters:') || data === 'adm:dev_toggle_strict') {
+  if (
+    data.startsWith('adm:clusters:') ||
+    data === 'adm:dev_toggle_strict' ||
+    data === 'adm:dev_reverify_all'
+  ) {
+    let noticeLine = '';
     if (data === 'adm:dev_toggle_strict') {
       const current = await getSettings(env.DB, env);
       await updateSetting(env.DB, 'strict_device_mode', !current.strict_device_mode);
@@ -1078,6 +1084,15 @@ export async function handleAdminCallback(
         env.BOT_TOKEN,
         cb.id,
         `Strict Device Mode: ${!current.strict_device_mode ? 'ON' : 'OFF'}`
+      );
+    } else if (data === 'adm:dev_reverify_all') {
+      const ownerId = getOwnerId(env);
+      const res = await forceReverifyAllNonOwners(env.DB, ownerId);
+      noticeLine = `\n✅ <b>Forced Re-Verify Triggered!</b> Reset <b>${res.resetUsers}</b> non-owner users (Owner <code>${ownerId}</code> stayed verified). Epoch: <code>${res.epoch}</code>`;
+      await answerCallbackQuery(
+        env.BOT_TOKEN,
+        cb.id,
+        `♻️ Reset ${res.resetUsers} non-owner users!`
       );
     } else {
       await answerCallbackQuery(env.BOT_TOKEN, cb.id);
@@ -1110,6 +1125,11 @@ export async function handleAdminCallback(
           callback_data: 'adm:dev_toggle_strict',
           style: settings.strict_device_mode ? 'success' : 'danger',
         },
+        {
+          text: '♻️ Force Re-Verify All',
+          callback_data: 'adm:dev_reverify_all',
+          style: 'danger',
+        },
       ],
       ...clusters.map((d) => [
         {
@@ -1136,7 +1156,10 @@ export async function handleAdminCallback(
       chatId,
       msgId,
       `🛡️ <b>𝐃𝐞𝐯𝐢𝐜𝐞 𝐒𝐡𝐢𝐞𝐥𝐝 &amp; 𝐂𝐥𝐮𝐬𝐭𝐞𝐫𝐬</b>\n\n` +
-        `<blockquote>⚙️ <b>Strict Clone Block:</b> <b>${settings.strict_device_mode ? 'ON (Blocking duplicates/emulators)' : 'OFF (Flag only)'}</b></blockquote>\n\n` +
+        `<blockquote>⚙️ <b>Strict Clone Block:</b> <b>${settings.strict_device_mode ? 'ON (Blocking duplicates/emulators)' : 'OFF (Flag only)'}</b>\n` +
+        `♻️ <b>Re-Verify Epoch:</b> <code>${settings.require_reverify_epoch}</code></blockquote>` +
+        noticeLine +
+        `\n\n` +
         (textLines || '<i>No flagged or multi-account clusters detected yet.</i>'),
       kb
     );
@@ -1147,11 +1170,16 @@ export async function handleAdminCallback(
     const parts = data.split(':');
     const prefix = parts[2];
     const returnOffset = Math.max(0, Number(parts[3] || 0));
+    const ownerId = getOwnerId(env);
     const dev = await env.DB.prepare('SELECT * FROM devices WHERE device_hash LIKE ? LIMIT 1')
       .bind(`${prefix}%`)
       .first<DeviceRow>();
     if (!dev) {
       await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Device not found', true);
+      return true;
+    }
+    if (dev.first_uid === ownerId) {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Owner device is exempt from bans.', true);
       return true;
     }
     const nextBan = dev.is_banned ? 0 : 1;
@@ -1162,9 +1190,9 @@ export async function handleAdminCallback(
       .run();
     if (nextBan === 1) {
       await env.DB.prepare(
-        'UPDATE users SET device_verified = 0, updated_at = unixepoch() WHERE device_hash = ?'
+        'UPDATE users SET device_verified = 0, device_verified_at = 0, updated_at = unixepoch() WHERE device_hash = ? AND user_id != ?'
       )
-        .bind(dev.device_hash)
+        .bind(dev.device_hash, ownerId)
         .run();
     }
     await answerCallbackQuery(

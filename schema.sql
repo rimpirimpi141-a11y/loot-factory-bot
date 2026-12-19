@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS users (
   upi_id TEXT,
   channel_verified INTEGER NOT NULL DEFAULT 0,
   device_verified INTEGER NOT NULL DEFAULT 0,
+  device_verified_at INTEGER NOT NULL DEFAULT 0,
   signup_credited INTEGER NOT NULL DEFAULT 0,
   refer_credited INTEGER NOT NULL DEFAULT 0,
   device_hash TEXT,
@@ -123,6 +124,8 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
   ('daily_bonus', '1'),
   ('maintenance', '0'),
   ('verify_required', '1'),
+  ('strict_device_mode', '1'),
+  ('require_reverify_epoch', '0'),
   ('logs_enabled', '1'),
   ('logs_channel_id', '-5448192668'),
   ('strict_force_join', '1');
