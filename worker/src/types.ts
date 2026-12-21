@@ -125,6 +125,12 @@ export interface BotSettings {
   refer_bonus: number;
   min_withdraw: number;
   daily_bonus: number;
+  min_shake_reward: number;
+  max_shake_reward: number;
+  daily_bonus_shakes: number;
+  refer_shakes: number;
+  tree_season_active: boolean;
+  bot_brand_name: string;
   maintenance: boolean;
   verify_required: boolean;
   strict_device_mode: boolean;
@@ -153,9 +159,20 @@ export interface UserRow {
   is_banned: number;
   pending_action: string | null;
   last_bonus_at: number;
+  shakes_balance: number;
+  total_shakes_used: number;
+  last_daily_shake_at: number;
   created_at: number;
   last_seen_at: number;
   updated_at: number;
+}
+
+export interface ShakeLogRow {
+  id: number;
+  user_id: number;
+  reward_amount: number;
+  source: string;
+  created_at: number;
 }
 
 export interface DeviceRow {

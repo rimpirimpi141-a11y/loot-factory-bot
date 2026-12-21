@@ -42,9 +42,9 @@ import { createBroadcastJob, processBroadcastTick } from './broadcast';
 
 function adminMainText(): string {
   return (
-    `🛡️ <b>𝐋𝐨𝐨𝐭 𝐅𝐚𝐜𝐭𝐨𝐫𝐲 • 𝐀𝐝𝐦𝐢𝐧 𝐂𝐨𝐦𝐦𝐚𝐧𝐝 𝐂𝐞𝐧𝐭𝐞𝐫</b>\n\n` +
-    `<i>Full D1 control deck — payouts, user ledger, resumable 100% broadcast engine, anti-abuse device clusters &amp; live logs.</i>\n\n` +
-    `<blockquote>⚡ Select a module below to execute live changes.</blockquote>`
+    `🎄 <b>Santa's Gift Tree • Admin Command Center</b>\n\n` +
+    `<i>100% inline D1 control deck — Shake Tree rewards, payouts, user ledger, resumable broadcast engine, Device Shield clusters &amp; masked logs.</i>\n\n` +
+    `<blockquote>⚡ Every setting change updates D1 and reflects inside the Mini App immediately.</blockquote>`
   );
 }
 
@@ -289,6 +289,96 @@ export async function handleAdminTextInput(
     return true;
   }
 
+  // 8b. Christmas Tree Shake Settings (Text Inputs)
+  if (action === 'adm:shake_min') {
+    const val = Math.round(Number(text) * 100) / 100;
+    if (!Number.isFinite(val) || val < 0.5) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Enter a valid number >= 0.5 (e.g. 3).');
+      return true;
+    }
+    const cur = await getSettings(env.DB, env);
+    await updateSetting(env.DB, 'min_shake_reward', val);
+    if (cur.max_shake_reward < val) {
+      await updateSetting(env.DB, 'max_shake_reward', val);
+    }
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ Min Shake Reward updated to <b>₹${val}</b> (strictly enforced on server).`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  if (action === 'adm:shake_max') {
+    const val = Math.round(Number(text) * 100) / 100;
+    const cur = await getSettings(env.DB, env);
+    if (!Number.isFinite(val) || val < cur.min_shake_reward) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `⚠️ Max Shake Reward must be >= current Min Shake Reward (₹${cur.min_shake_reward}).`
+      );
+      return true;
+    }
+    await updateSetting(env.DB, 'max_shake_reward', val);
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ Max Shake Reward updated to <b>₹${val}</b>.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  if (action === 'adm:shake_daily') {
+    const val = Math.trunc(Number(text));
+    if (!Number.isFinite(val) || val < 1 || val > 3) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Daily Bonus Shakes must be between 1 and 3.');
+      return true;
+    }
+    await updateSetting(env.DB, 'daily_bonus_shakes', val);
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ Daily Bonus Shakes set to <b>${val}</b> shake${val === 1 ? '' : 's'}/day.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  if (action === 'adm:shake_refer') {
+    const val = Math.trunc(Number(text));
+    if (!Number.isFinite(val) || val < 0 || val > 20) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Enter a valid integer (0–20) for Per-Refer Shakes.');
+      return true;
+    }
+    await updateSetting(env.DB, 'refer_shakes', val);
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ Per-Refer Shakes updated to <b>+${val}</b> shake${val === 1 ? '' : 's'} per verified friend.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  if (action === 'adm:brand_name') {
+    const clean = text.slice(0, 48).trim();
+    if (!clean) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Brand name cannot be empty.');
+      return true;
+    }
+    await updateSetting(env.DB, 'bot_brand_name', clean);
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ Brand name updated to <b>${escapeHtml(clean)}</b>.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
   // 9. Flag / Reset Device by hash prefix or UID
   if (action === 'adm:reset_device') {
     const uid = Number(text);
@@ -385,6 +475,7 @@ async function sendUserDetailCard(
     `📈 <b>Total Earned:</b> ₹${u.total_earned.toFixed(2)}\n` +
     `🏦 <b>Withdrawn:</b> ₹${u.total_withdrawn.toFixed(2)}\n` +
     `👥 <b>Referrals:</b> ${u.referral_count}\n` +
+    `🎁 <b>Shakes Ready:</b> ${u.shakes_balance} | 🎄 <b>Opened:</b> ${u.total_shakes_used}\n` +
     `📢 <b>Channel:</b> ${u.channel_verified ? '✅' : '❌'} | 🛡️ <b>Device:</b> ${u.device_verified ? '✅' : '❌'}\n` +
     `📲 <b>UPI:</b> ${u.upi_id ? `<code>${escapeHtml(u.upi_id)}</code>` : '<i>None</i>'}\n` +
     `🔑 <b>Device Hash:</b> ${u.device_hash ? `<code>${u.device_hash.slice(0, 14)}...</code>` : '<i>None</i>'}\n` +
@@ -836,26 +927,33 @@ export async function handleAdminCallback(
        FROM devices`
     ).first<{ total_devices: number; clusters: number; banned_devices: number }>();
 
+    const shakeStats = await env.DB.prepare(
+      `SELECT COUNT(*) AS shakes_count, COALESCE(SUM(reward_amount), 0) AS shakes_total
+       FROM shake_logs`
+    ).first<{ shakes_count: number; shakes_total: number }>();
+
     const txt =
       data === 'adm:stats_fin'
-        ? `💰 <b>𝐅𝐢𝐧𝐚𝐧𝐜𝐢𝐚𝐥 𝐁𝐫𝐞𝐚𝐤𝐝𝐨𝐰𝐧</b>\n\n<blockquote>` +
+        ? `💰 <b>Financial Breakdown</b>\n\n<blockquote>` +
           `🏦 <b>Active Wallet Liability:</b> ₹${Number(uStats?.wallet_liability ?? 0).toFixed(2)}\n` +
           `📈 <b>Lifetime Credited:</b> ₹${Number(uStats?.total_earned ?? 0).toFixed(2)}\n` +
+          `🎁 <b>Gift Tree Drops (${shakeStats?.shakes_count ?? 0}):</b> ₹${Number(shakeStats?.shakes_total ?? 0).toFixed(2)}\n` +
           `✅ <b>Total Paid Out:</b> ₹${Number(uStats?.total_paid ?? 0).toFixed(2)}\n` +
           `⏳ <b>Pending Payouts (${wdStats?.pending_cnt ?? 0}):</b> ₹${Number(wdStats?.pending_amt ?? 0).toFixed(2)}` +
           `</blockquote>`
         : data === 'adm:stats_ver'
-          ? `🛡️ <b>𝐕𝐞𝐫𝐢𝐟𝐢𝐜𝐚𝐭𝐢𝐨𝐧 𝐒𝐭𝐚𝐭𝐬</b>\n\n<blockquote>` +
+          ? `🛡️ <b>Verification Stats</b>\n\n<blockquote>` +
             `👥 <b>Total Users:</b> ${Number(uStats?.total ?? 0)}\n` +
             `📢 <b>Channel Verified:</b> ${Number(uStats?.ch_ok ?? 0)}\n` +
             `🔐 <b>Device Verified:</b> ${Number(uStats?.dev_ok ?? 0)}\n` +
             `📱 <b>Unique Devices:</b> ${Number(devStats?.total_devices ?? 0)}\n` +
-            `⚠️ <b>Clusters (>1 acc):</b> ${Number(devStats?.clusters ?? 0)}\n` +
+            `⚠️ <b>Clusters (&gt;1 acc):</b> ${Number(devStats?.clusters ?? 0)}\n` +
             `🚫 <b>Banned Devices:</b> ${Number(devStats?.banned_devices ?? 0)}` +
             `</blockquote>`
-          : `📊 <b>𝐁𝐨𝐭 𝐃𝐞𝐭𝐚𝐢𝐥𝐞𝐝 𝐒𝐭𝐚𝐭𝐬</b>\n\n<blockquote>` +
+          : `📊 <b>Bot Detailed Stats</b>\n\n<blockquote>` +
             `👥 <b>Users:</b> ${Number(uStats?.total ?? 0)} (Banned: ${Number(uStats?.banned ?? 0)})\n` +
             `🛡️ <b>Fully Verified:</b> ${Number(uStats?.dev_ok ?? 0)}\n` +
+            `🎄 <b>Tree Shakes Dropped:</b> ${Number(shakeStats?.shakes_count ?? 0)} (₹${Number(shakeStats?.shakes_total ?? 0).toFixed(2)})\n` +
             `💰 <b>Wallet Liability:</b> ₹${Number(uStats?.wallet_liability ?? 0).toFixed(2)}\n` +
             `⏳ <b>Pending Queue:</b> ${wdStats?.pending_cnt ?? 0} (₹${Number(wdStats?.pending_amt ?? 0).toFixed(2)})` +
             `</blockquote>`;
@@ -1028,7 +1126,120 @@ export async function handleAdminCallback(
     return true;
   }
 
-  // 8. Set Rates
+  // 8a. Christmas Tree Shake Settings (100% Inline)
+  if (
+    data === 'adm:shakes' ||
+    data === 'adm:toggle_season' ||
+    data === 'adm:toggle_maint' ||
+    data.startsWith('adm:daily_quick:')
+  ) {
+    if (data === 'adm:toggle_season') {
+      const cur = await getSettings(env.DB, env);
+      await updateSetting(env.DB, 'tree_season_active', !cur.tree_season_active);
+      await answerCallbackQuery(
+        env.BOT_TOKEN,
+        cb.id,
+        `Season Active: ${!cur.tree_season_active ? 'ON' : 'OFF'}`
+      );
+    } else if (data === 'adm:toggle_maint') {
+      const cur = await getSettings(env.DB, env);
+      await updateSetting(env.DB, 'maintenance', !cur.maintenance);
+      await answerCallbackQuery(
+        env.BOT_TOKEN,
+        cb.id,
+        `Maintenance Mode: ${!cur.maintenance ? 'ON' : 'OFF'}`
+      );
+    } else if (data.startsWith('adm:daily_quick:')) {
+      const qty = Math.min(3, Math.max(1, Math.trunc(Number(data.split(':')[2] || 1))));
+      await updateSetting(env.DB, 'daily_bonus_shakes', qty);
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, `Daily Shakes set to ${qty}`);
+    } else {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    }
+
+    const s = await getSettings(env.DB, env);
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `🎄 <b>Christmas Tree Shake Settings</b>\n\n` +
+        `<blockquote>` +
+        `🏷️ <b>Brand Name:</b> ${escapeHtml(s.bot_brand_name)}\n` +
+        `💵 <b>Min Shake Reward:</b> <b>₹${s.min_shake_reward}</b> <i>(guaranteed floor)</i>\n` +
+        `💎 <b>Max Shake Reward:</b> <b>₹${s.max_shake_reward}</b>\n` +
+        `🎅 <b>Daily Bonus Shakes:</b> <b>${s.daily_bonus_shakes}</b>/day <i>(1–3)</i>\n` +
+        `🤝 <b>Per-Refer Shakes:</b> <b>+${s.refer_shakes}</b> shake${s.refer_shakes === 1 ? '' : 's'}\n` +
+        `🟢 <b>Season Active:</b> ${s.tree_season_active ? 'ON (Live)' : 'OFF (Paused)'}\n` +
+        `🛠️ <b>Maintenance:</b> ${s.maintenance ? 'ON (Locked)' : 'OFF'}` +
+        `</blockquote>`,
+      [
+        [
+          { text: `Edit Min (₹${s.min_shake_reward})`, callback_data: 'adm:shake_ask:min', style: 'success' },
+          { text: `Edit Max (₹${s.max_shake_reward})`, callback_data: 'adm:shake_ask:max', style: 'success' },
+        ],
+        [
+          { text: 'Daily: 1', callback_data: 'adm:daily_quick:1', style: s.daily_bonus_shakes === 1 ? 'success' : 'primary' },
+          { text: 'Daily: 2', callback_data: 'adm:daily_quick:2', style: s.daily_bonus_shakes === 2 ? 'success' : 'primary' },
+          { text: 'Daily: 3', callback_data: 'adm:daily_quick:3', style: s.daily_bonus_shakes === 3 ? 'success' : 'primary' },
+        ],
+        [
+          { text: `Per-Refer (+${s.refer_shakes})`, callback_data: 'adm:shake_ask:refer', style: 'primary' },
+          { text: 'Edit Brand Name', callback_data: 'adm:shake_ask:brand', style: 'primary' },
+        ],
+        [
+          {
+            text: s.tree_season_active ? '🎄 Season: ON' : '⏸️ Season: OFF',
+            callback_data: 'adm:toggle_season',
+            style: s.tree_season_active ? 'success' : 'danger',
+          },
+          {
+            text: s.maintenance ? '🛠️ Maint: ON' : '✅ Maint: OFF',
+            callback_data: 'adm:toggle_maint',
+            style: s.maintenance ? 'danger' : 'primary',
+          },
+        ],
+        [
+          { text: '« Back', callback_data: 'adm:main', style: 'primary' },
+          { text: '✖ Close', callback_data: 'adm:close', style: 'primary' },
+        ],
+      ]
+    );
+    return true;
+  }
+
+  if (data.startsWith('adm:shake_ask:')) {
+    const kind = data.split(':')[2];
+    const cfg: Record<string, { action: string; prompt: string }> = {
+      min: {
+        action: 'adm:shake_min',
+        prompt: '💵 Reply with new <b>Min Shake Reward</b> (₹, e.g. <code>3</code>). Server strictly guarantees every reward >= this value:',
+      },
+      max: {
+        action: 'adm:shake_max',
+        prompt: '💎 Reply with new <b>Max Shake Reward</b> (₹, e.g. <code>5</code>). Must be >= Min Shake Reward:',
+      },
+      daily: {
+        action: 'adm:shake_daily',
+        prompt: '🎅 Reply with <b>Daily Bonus Shakes</b> (<code>1</code>, <code>2</code>, or <code>3</code>):',
+      },
+      refer: {
+        action: 'adm:shake_refer',
+        prompt: '🤝 Reply with <b>Per-Refer Shakes</b> (integer, e.g. <code>1</code>):',
+      },
+      brand: {
+        action: 'adm:brand_name',
+        prompt: "🏷️ Reply with the new <b>Bot / Mini App Brand Name</b> (e.g. <code>Santa's Gift Tree</code>):",
+      },
+    };
+    const chosen = cfg[kind];
+    if (!chosen) return true;
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, chosen.action);
+    await sendMessage(env.BOT_TOKEN, chatId, `${chosen.prompt}\n\n<i>Send <code>cancel</code> to abort.</i>`);
+    return true;
+  }
+
+  // 8. Set Rates (Legacy payout & optional signup bonus)
   if (data === 'adm:rates') {
     await answerCallbackQuery(env.BOT_TOKEN, cb.id);
     const s = await getSettings(env.DB, env);
@@ -1036,20 +1247,21 @@ export async function handleAdminCallback(
       env,
       chatId,
       msgId,
-      `⚙️ <b>𝐄𝐜𝐨𝐧𝐨𝐦𝐲 𝐑𝐚𝐭𝐞𝐬</b>\n\n` +
+      `⚙️ <b>Payout &amp; Optional Bonus Rates</b>\n\n` +
         `<blockquote>` +
-        `🎁 <b>Signup Bonus:</b> ₹${s.signup_bonus}\n` +
-        `🤝 <b>Per Refer Bonus:</b> ₹${s.refer_bonus}\n` +
-        `🏦 <b>Min Withdraw:</b> ₹${s.min_withdraw}` +
+        `🎁 <b>Optional Signup Cash:</b> ₹${s.signup_bonus}\n` +
+        `🏦 <b>Min Withdraw:</b> ₹${s.min_withdraw}\n` +
+        `🎄 <b>Shake Range:</b> ₹${s.min_shake_reward}–₹${s.max_shake_reward}\n` +
+        `🤝 <b>Per-Refer Shakes:</b> +${s.refer_shakes}` +
         `</blockquote>`,
       [
         [
-          { text: 'Set Signup Bonus', callback_data: 'adm:rate_set:signup', style: 'success' },
-          { text: 'Set Per Refer', callback_data: 'adm:rate_set:refer', style: 'success' },
+          { text: 'Set Min Withdraw', callback_data: 'adm:rate_set:min_wd', style: 'primary' },
+          { text: 'Set Signup Cash', callback_data: 'adm:rate_set:signup', style: 'success' },
         ],
         [
-          { text: 'Set Min Withdraw', callback_data: 'adm:rate_set:min_wd', style: 'primary' },
-          { text: '🔄 View Rates', callback_data: 'adm:rates', style: 'primary' },
+          { text: '🎄 Shake Tree Settings', callback_data: 'adm:shakes', style: 'success' },
+          { text: '🔄 Refresh', callback_data: 'adm:rates', style: 'primary' },
         ],
         [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
       ]

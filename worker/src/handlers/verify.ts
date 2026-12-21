@@ -55,7 +55,7 @@ export function buildVerifyCorsHeaders(request: Request): Record<string, string>
   };
 }
 
-function jsonWithCors(
+export function jsonWithCors(
   request: Request,
   payload: Record<string, unknown>,
   status = 200
@@ -86,7 +86,7 @@ export function handleGetVerify(request: Request): Response {
   });
 }
 
-async function resolveMiniAppUserId(
+export async function resolveMiniAppUserId(
   env: Env,
   rawInitData: string,
   fallbackUserId?: unknown
@@ -403,7 +403,7 @@ export async function handlePostVerifyDevice(
       result.verified || result.ownerExempt || user?.device_verified === 1;
 
     let botNotice =
-      `🛡️ <b>𝐃𝐞𝐯𝐢𝐜𝐞 𝐒𝐡𝐢𝐞𝐥𝐝 • ${result.status === 'verified' ? '𝐕𝐞𝐫𝐢𝐟𝐢𝐞𝐝' : '𝐅𝐥𝐚𝐠𝐠𝐞𝐝'}</b>\n\n` +
+      `🎄 <b>${escapeHtml(settings.bot_brand_name)} • Device Shield ${result.status === 'verified' ? 'Verified' : 'Flagged'}</b>\n\n` +
       `<blockquote>` +
       `🆔 <b>UID:</b> <code>${uid}</code>\n` +
       `🔑 <b>Device Hash:</b> <code>${deviceHash}</code>\n` +
@@ -413,13 +413,13 @@ export async function handlePostVerifyDevice(
 
     if (rewards.signupCreditedNow) {
       botNotice +=
-        `🎉 <b>𝐁𝐎𝐎𝐌! ₹${rewards.signupAmount} 𝐒𝐢𝐠𝐧𝐮𝐩 𝐁𝐨𝐧𝐮𝐬 Credited!</b>\n` +
-        `<i>Wallet ready hai — Refer dabao aur ₹${settings.refer_bonus}/friend kamana shuru karo!</i>`;
+        `🎁 <b>Festive Welcome! ₹${rewards.signupAmount} Signup Bonus Credited!</b>\n` +
+        `<i>Open the Christmas Tree Mini App to claim daily shakes and invite friends for +${settings.refer_shakes} Shake each!</i>`;
     } else if (user && user.channel_verified !== 1) {
       botNotice +=
-        `📢 <i>Last step baaki hai:</i> Force-Join channels join karke <b>🔄 Refresh Status</b> dabao aur apna <b>₹${settings.signup_bonus} Signup Bonus</b> unlock karo!`;
+        `📢 <i>One final step:</i> Join all required Force Channels and tap <b>🔄 Sync Verification Status</b> to unlock Santa's Gift Tree!`;
     } else {
-      botNotice += `✅ <i>Aapka account 100% verified aur payout-ready hai!</i>`;
+      botNotice += `✅ <i>Your sleigh pass is verified! Shake the Christmas Tree inside the Mini App to unwrap ₹${settings.min_shake_reward}–₹${settings.max_shake_reward} gifts.</i>`;
     }
 
     await sendMessage(env.BOT_TOKEN, uid, botNotice);
@@ -428,30 +428,32 @@ export async function handlePostVerifyDevice(
       env.DB,
       env,
       result.isCluster
-        ? `⚠️ <b>𝐃𝐞𝐯𝐢𝐜𝐞 𝐂𝐥𝐮𝐬𝐭𝐞𝐫 𝐅𝐥𝐚𝐠𝐠𝐞𝐝</b>\n<blockquote>🆔 <b>UID:</b> <code>${uid}</code>\n🔑 <b>Device:</b> <code>${escapeHtml(deviceHash.slice(0, 12))}***</code>\n👥 <b>Linked Accounts:</b> <b>${result.accountCount}</b>\n📌 <b>Status:</b> ${result.status}</blockquote>`
-        : `🛡️ <b>𝐃𝐞𝐯𝐢𝐜𝐞 𝐕𝐞𝐫𝐢𝐟𝐢𝐞𝐝</b>\n<blockquote>🆔 <b>UID:</b> <code>${uid}</code>\n🔑 <b>Device:</b> <code>${escapeHtml(deviceHash.slice(0, 12))}***</code>\n📌 <b>Status:</b> verified${result.ownerExempt ? ' (owner)' : ''}</blockquote>`
+        ? `⚠️ <b>Device Cluster Flagged</b>\n<blockquote>🆔 <b>UID:</b> <code>${uid}</code>\n🔑 <b>Device:</b> <code>${escapeHtml(deviceHash.slice(0, 12))}***</code>\n👥 <b>Linked Accounts:</b> <b>${result.accountCount}</b>\n📌 <b>Status:</b> ${result.status}</blockquote>`
+        : `🛡️ <b>Device Verified</b>\n<blockquote>🆔 <b>UID:</b> <code>${uid}</code>\n🔑 <b>Device:</b> <code>${escapeHtml(deviceHash.slice(0, 12))}***</code>\n📌 <b>Status:</b> verified${result.ownerExempt ? ' (owner)' : ''}</blockquote>`
     );
 
-    if (rewards.referCreditedNow && rewards.referrerId) {
+    if (rewards.referShakesCreditedNow && rewards.referrerId) {
       await sendMessage(
         env.BOT_TOKEN,
         rewards.referrerId,
-        `💸 <b>𝐑𝐞𝐟𝐞𝐫𝐫𝐚𝐥 𝐏𝐚𝐲𝐨𝐮𝐭 • +₹${rewards.referAmount}</b>\n\n` +
-          `<i>Boom! Aapke invite ne Channel + Device Shield dono pass kar liye!</i>\n\n` +
+        `🎄 <b>Ho-Ho-Ho! +${rewards.referShakesAmount} Tree Shake Earned!</b>\n\n` +
+          `<i>Your friend completed Channel Join + Device Shield — your gift shake is waiting on the tree!</i>\n\n` +
           `<blockquote>` +
-          `👤 <b>Verified Referral UID:</b> <code>${uid}</code>\n` +
-          `💰 <b>Instant Credit:</b> <b>+₹${rewards.referAmount}</b>` +
-          `</blockquote>`
+          `👤 <b>Verified Friend UID:</b> <code>${uid}</code>\n` +
+          `🎁 <b>Reward:</b> <b>+${rewards.referShakesAmount} Shake${rewards.referShakesAmount === 1 ? '' : 's'}</b>\n` +
+          `✨ <b>Win Range:</b> ₹${settings.min_shake_reward}–₹${settings.max_shake_reward} per shake` +
+          `</blockquote>\n\n` +
+          `<i>Tap <b>Bonus / Shake Tree</b> to open the Mini App and shake your reward!</i>`
       );
 
       await sendPublicLog(
         env.DB,
         env,
-        `🤝 <b>𝐕𝐞𝐫𝐢𝐟𝐢𝐞𝐝 𝐑𝐞𝐟𝐞𝐫𝐫𝐚𝐥 𝐏𝐚𝐲𝐨𝐮𝐭</b>\n` +
+        `🤝 <b>Verified Referral Shake Credit</b>\n` +
           `<blockquote>` +
           `👤 <b>Referrer UID:</b> <code>${rewards.referrerId}</code>\n` +
           `🆕 <b>New User UID:</b> <code>${uid}</code>\n` +
-          `💸 <b>Credited:</b> ₹${rewards.referAmount}\n` +
+          `🎁 <b>Credited:</b> +${rewards.referShakesAmount} Shake\n` +
           `🛡️ <b>Device:</b> <code>${deviceHash.slice(0, 10)}***</code>` +
           `</blockquote>`
       );
@@ -477,12 +479,12 @@ export async function handlePostVerifyDevice(
       message: rewards.signupCreditedNow
         ? `Device verified & ₹${rewards.signupAmount} Signup Bonus credited!`
         : user && user.channel_verified !== 1
-          ? 'Device Shield verified! Complete Channel Join in the bot to unlock your bonus.'
+          ? 'Device Shield verified! Join the required channels to unlock the Gift Tree.'
           : result.ownerExempt
             ? 'Owner device verified & exempt from clone flags.'
             : result.status === 'flagged_clone'
               ? `Device linked with cluster warning (${result.accountCount} accounts).`
-              : 'Device Shield verified successfully.',
+              : 'Device Shield verified! Welcome to Santa\'s Gift Tree.',
     });
   } catch (err) {
     console.error('[verify-device] db_or_handler_error', err instanceof Error ? err.message : String(err));

@@ -10,14 +10,8 @@ import {
 import { escapeHtml } from './telegram';
 
 /**
- * Builds the Bot API 9.4 Colorful Bottom Reply Keyboard.
- *
- * Bot API 9.4 `style` field on KeyboardButton:
- * - "success" -> Emerald green highlight (Balance, Bonus, Refer)
- * - "primary" -> Electric blue highlight (Gift code, Wallet, Bot stats, Verify)
- * - "danger"  -> Crimson red highlight (Admin Panel for Owner ID 8838351233)
- *
- * `resize_keyboard: true` keeps the bottom panel sleek and toggleable from the input bar.
+ * Familiar Christmas Seasonal Reply Keyboard (Bot API 9.4 button styles).
+ * Admin Panel button is appended strictly for OWNER_ID (8838351233) ONLY.
  */
 export function buildUserReplyKeyboard(
   userId: number,
@@ -26,18 +20,18 @@ export function buildUserReplyKeyboard(
   const keyboard: StyledKeyboardButton[][] = [
     [
       { text: 'Balance', style: 'success' },
+      { text: 'Bonus / Shake Tree', style: 'success' },
       { text: 'Gift code', style: 'primary' },
-      { text: 'Bonus', style: 'success' },
     ],
     [
-      { text: 'Wallet', style: 'primary' },
-      { text: 'Bot stats', style: 'primary' },
-      { text: 'Refer', style: 'success' },
+      { text: 'Refer & Earn', style: 'success' },
+      { text: 'Wallet / Withdraw', style: 'primary' },
+      { text: 'Support / Rules', style: 'primary' },
     ],
     [{ text: 'Verify', style: 'primary' }],
   ];
 
-  // Owner Privilege: Automatically append the 8th button "Admin Panel" for OWNER_ID (8838351233)
+  // Owner Privilege: Append Admin Panel trigger for OWNER_ID (8838351233) only
   if (userId === ownerId) {
     keyboard[2].push({ text: 'Admin Panel', style: 'danger' });
   }
@@ -46,14 +40,13 @@ export function buildUserReplyKeyboard(
     keyboard,
     resize_keyboard: true,
     is_persistent: true,
-    input_field_placeholder: 'Tap a reward action below...',
+    input_field_placeholder: '🎄 Shake the tree or pick a festive action...',
   };
 }
 
 /**
- * Builds the Force-Join + Telegram Mini App Verification Inline Keyboard.
- * Strictly uses `web_app` for Device Verification so `Telegram.WebApp.initData`
- * is cryptographically signed and external browsers are locked out.
+ * Builds the Force-Join + Christmas Mini App Verification Inline Keyboard.
+ * Strictly uses `web_app` so `Telegram.WebApp.initData` is cryptographically signed.
  */
 export function buildVerifyGateInlineKeyboard(
   channels: ForceChannelRow[],
@@ -72,7 +65,7 @@ export function buildVerifyGateInlineKeyboard(
         : 'https://t.me');
     rows.push([
       {
-        text: `📢 ${label}`,
+        text: `🎄 ${label}`,
         url: joinUrl,
         style: 'primary',
       },
@@ -92,16 +85,24 @@ export function buildVerifyGateInlineKeyboard(
   if (!deviceVerified) {
     rows.push([
       {
-        text: '🛡️ Launch Device Shield Mini App',
+        text: '🛡️ Open Device Shield & Tree',
         web_app: { url: verifyUrl },
         style: 'primary',
+      },
+    ]);
+  } else if (channelVerified) {
+    rows.push([
+      {
+        text: '🎄 Open Santa\'s Gift Tree',
+        web_app: { url: verifyUrl },
+        style: 'success',
       },
     ]);
   }
 
   rows.push([
     {
-      text: '🔄 Sync Verification Status',
+      text: '🔄 Refresh Status',
       callback_data: 'user:refresh_status',
       style: 'success',
     },
@@ -115,53 +116,62 @@ export function formatWelcomeCard(
   settings: BotSettings,
   missingCount: number
 ): string {
-  const name = escapeHtml(user.first_name || 'Earner');
+  const brand = escapeHtml(settings.bot_brand_name || "Santa's Gift Tree");
+  const name = escapeHtml(user.first_name || 'Friend');
   const chBadge = user.channel_verified
     ? '✅ Joined & Verified'
     : `⏳ Pending (${missingCount} channel${missingCount === 1 ? '' : 's'} left)`;
   const devBadge = user.device_verified ? '✅ Shield Cleared' : '🛡️ Mini App Pending';
   const rewardReady =
     user.channel_verified && user.device_verified
-      ? '🔓 <b>Unlocked — Instant Payouts Active</b>'
-      : `🔒 <i>Complete both gates to unlock ₹${settings.signup_bonus} Signup Bonus</i>`;
+      ? '🔓 <b>Unlocked — Shake the Tree Now!</b>'
+      : '🔒 <i>Join channels & verify your device to unlock gift shakes</i>';
 
   return (
-    `🏭 <b>𝐋𝐨𝐨𝐭 𝐅𝐚𝐜𝐭𝐨𝐫𝐲</b> — <i>Fastest UPI Rewards Engine</i>\n\n` +
-    `Kya haal hai <b>${name}</b>! 🚀 Aaj se har invite, daily drop aur gift code seedha aapke <b>UPI wallet</b> mein count hoga — <i>no fake points, pure ₹ cash.</i>\n\n` +
+    `🎄 <b>${brand}</b> — <i>Christmas Seasonal Edition</i>\n\n` +
+    `❄️ <i>“May your holidays sparkle with real gifts, warm joy, and instant cheer.”</i>\n\n` +
+    `Merry Christmas <b>${name}</b>! 🎅 Every daily check-in and every friend you invite lets you <b>shake the magic Christmas tree</b> and unwrap guaranteed cash right inside the Mini App.\n\n` +
     `<blockquote>` +
     `🆔 <b>Your UID:</b> <code>${user.user_id}</code>\n` +
     `💰 <b>Wallet Balance:</b> <b>₹${user.balance.toFixed(2)}</b>\n` +
+    `🎁 <b>Shakes Ready:</b> <b>${user.shakes_balance}</b>\n` +
     `📢 <b>Channel Gate:</b> ${chBadge}\n` +
     `🛡️ <b>Device Shield:</b> ${devBadge}\n` +
-    `⚡ <b>Account Status:</b> ${rewardReady}` +
+    `✨ <b>Tree Access:</b> ${rewardReady}` +
     `</blockquote>\n\n` +
-    `🔥 <b>𝐋𝐢𝐯𝐞 𝐄𝐜𝐨𝐧𝐨𝐦𝐲 𝐑𝐚𝐭𝐞𝐬:</b>\n` +
-    `• <b>Signup Bonus:</b> ₹${settings.signup_bonus} <i>(after 2-step verify)</i>\n` +
-    `• <b>Per Verified Refer:</b> ₹${settings.refer_bonus} <i>(instant credit)</i>\n` +
-    `• <b>Minimum Withdraw:</b> ₹${settings.min_withdraw} <i>(direct UPI)</i>\n\n` +
-    `<i>Neeche keyboard se apna dashboard chalao — Sab kuch 1-tap pe hai!</i>`
+    `🎅 <b>𝐅𝐞𝐬𝐭𝐢𝐯𝐞 𝐑𝐞𝐰𝐚𝐫𝐝𝐬:</b>\n` +
+    `• <b>Every Tree Shake:</b> ₹${settings.min_shake_reward}–₹${settings.max_shake_reward} <i>(₹${settings.min_shake_reward}+ guaranteed!)</i>\n` +
+    `• <b>Daily Bonus:</b> +${settings.daily_bonus_shakes} free shake${settings.daily_bonus_shakes === 1 ? '' : 's'}/day\n` +
+    `• <b>Per Verified Invite:</b> <b>+${settings.refer_shakes} Shake</b> <i>(open Mini App to shake &amp; claim cash!)</i>\n` +
+    `• <b>Min Withdraw:</b> ₹${settings.min_withdraw} <i>(direct UPI)</i>\n\n` +
+    `<i>Use the festive buttons below to shake the tree, invite friends, or cash out!</i>`
   );
 }
 
 export function formatBalanceCard(user: UserRow, settings: BotSettings): string {
+  const brand = escapeHtml(settings.bot_brand_name || "Santa's Gift Tree");
   const withdrawable = user.balance >= settings.min_withdraw;
   const remaining = Math.max(0, settings.min_withdraw - user.balance);
-  const refsNeeded =
-    settings.refer_bonus > 0 ? Math.ceil(remaining / settings.refer_bonus) : 0;
+  const shakesNeeded =
+    settings.min_shake_reward > 0
+      ? Math.ceil(remaining / settings.min_shake_reward)
+      : 0;
 
   return (
-    `💎 <b>𝐋𝐨𝐨𝐭 𝐅𝐚𝐜𝐭𝐨𝐫𝐲 • 𝐁𝐚𝐥𝐚𝐧𝐜𝐞 &amp; 𝐄𝐚𝐫𝐧𝐢𝐧𝐠𝐬</b>\n\n` +
-    `<i>Aapke account ka real-time ledger summary:</i>\n\n` +
+    `🎄 <b>${brand} • Balance &amp; Gift Ledger</b>\n\n` +
+    `<i>“Every little gift under the tree adds up to a brighter season.”</i>\n\n` +
     `<blockquote>` +
     `🆔 <b>Account UID:</b> <code>${user.user_id}</code>\n` +
     `💵 <b>Withdrawable Balance:</b> <b>₹${user.balance.toFixed(2)}</b>\n` +
+    `🎁 <b>Shakes Available:</b> <b>${user.shakes_balance}</b>\n` +
+    `🎅 <b>Gifts Unwrapped:</b> <b>${user.total_shakes_used}</b>\n` +
     `📈 <b>Lifetime Earned:</b> ₹${user.total_earned.toFixed(2)}\n` +
     `🏦 <b>Total Paid Out:</b> ₹${user.total_withdrawn.toFixed(2)}\n` +
     `👥 <b>Verified Referrals:</b> <b>${user.referral_count}</b>` +
     `</blockquote>\n\n` +
     (withdrawable
-      ? `🚀 <b>Target Hit!</b> Aapka balance ₹${settings.min_withdraw} cross kar chuka hai — abhi <b>Wallet</b> dabao aur UPI payout lagao!`
-      : `🎯 <i>Sirf <b>₹${remaining.toFixed(2)}</b> aur chahiye</i> (≈ <b>${refsNeeded}</b> verified refer${refsNeeded === 1 ? '' : 's'}) minimum ₹${settings.min_withdraw} unlock karne ke liye!`)
+      ? `🎉 <b>Wish Granted!</b> You've crossed ₹${settings.min_withdraw} — tap <b>Wallet / Withdraw</b> (in bot or Mini App) to request your UPI payout!`
+      : `🎯 <i>Only <b>₹${remaining.toFixed(2)}</b> more to withdraw</i> (~<b>${shakesNeeded}</b> tree shake${shakesNeeded === 1 ? '' : 's'} at ₹${settings.min_shake_reward}+ guaranteed each)!`)
   );
 }
 
@@ -171,23 +181,26 @@ export function formatReferCard(
   settings: BotSettings
 ): string {
   const refLink = `https://t.me/${botUsername}?start=${user.user_id}`;
+  const shakeWord = settings.refer_shakes === 1 ? 'Shake' : 'Shakes';
   return (
-    `🚀 <b>𝐑𝐞𝐟𝐞𝐫 &amp; 𝐄𝐚𝐫𝐧 • ₹${settings.refer_bonus} Per Genuine Invite</b>\n\n` +
-    `Har friend jo aapke link se aake <b>Channel Join + Device Shield Mini App</b> clear karega:\n` +
-    `• Aapko seedha milega: <b>+₹${settings.refer_bonus}</b>\n` +
-    `• Friend ko milega: <b>+₹${settings.signup_bonus}</b>\n\n` +
+    `🎅 <b>Share the Magic • +${settings.refer_shakes} ${shakeWord} Per Friend</b>\n\n` +
+    `<i>“Happiness multiplies every time you share a gift.”</i>\n\n` +
+    `Invite friends with your personal link. Whenever a valid friend joins our channels &amp; passes Device Shield:\n` +
+    `• You earn: <b>+${settings.refer_shakes} Tree ${shakeWord}</b> <i>(NOT instant cash in bot!)</i>\n` +
+    `• Open the <b>Christmas Tree Mini App</b> to shake the tree and unwrap <b>₹${settings.min_shake_reward}–₹${settings.max_shake_reward}</b> per gift!\n\n` +
     `<blockquote>` +
     `🔗 <b>Tap to Copy Your Invite Link:</b>\n` +
     `<code>${escapeHtml(refLink)}</code>\n\n` +
-    `👥 <b>Verified Referrals:</b> <b>${user.referral_count}</b>\n` +
-    `💸 <b>Referral Rate:</b> <b>₹${settings.refer_bonus} / user</b>` +
+    `👥 <b>Verified Friends:</b> <b>${user.referral_count}</b>\n` +
+    `🎁 <b>Shakes Ready Now:</b> <b>${user.shakes_balance}</b>` +
     `</blockquote>\n\n` +
-    `🛡️ <i>Anti-abuse device shield sirf real users ko count karta hai — zero fake deductions, 100% genuine payouts!</i>`
+    `🛡️ <i>Device Shield keeps every holiday reward fair — 1 real device per account.</i>`
   );
 }
 
 /**
- * Builds the 11-module Inline Admin Panel Main Menu using Bot API 9.4 `style` colors.
+ * Strictly Inline Keyboard Admin Panel Menu (Bot API 9.4 color styles).
+ * Never overwrites the user's bottom reply keyboard and never lives in the Mini App.
  */
 export function buildAdminMainInlineKeyboard(): {
   inline_keyboard: StyledInlineKeyboardButton[][];
@@ -196,65 +209,70 @@ export function buildAdminMainInlineKeyboard(): {
     inline_keyboard: [
       [
         {
-          text: '1. Pending Payouts',
+          text: '🎄 Shake Tree Settings',
+          callback_data: 'adm:shakes',
+          style: 'success',
+        },
+        {
+          text: '💸 Pending Payouts',
           callback_data: 'adm:payouts:0',
           style: 'danger',
         },
+      ],
+      [
         {
-          text: '2. User List',
+          text: '👥 User List',
           callback_data: 'adm:users:0',
           style: 'primary',
         },
-      ],
-      [
         {
-          text: '3. Manage Admin',
+          text: '👮 Manage Admin',
           callback_data: 'adm:admins',
           style: 'primary',
         },
+      ],
+      [
         {
-          text: '4. Broadcast',
+          text: '📣 Broadcast',
           callback_data: 'adm:broadcast',
           style: 'danger',
         },
-      ],
-      [
         {
-          text: '5. Bot Detailed Stats',
+          text: '📊 Detailed Stats',
           callback_data: 'adm:stats',
           style: 'success',
         },
+      ],
+      [
         {
-          text: '6. Force Join Set',
+          text: '📢 Force Channels',
           callback_data: 'adm:channels',
           style: 'primary',
         },
-      ],
-      [
         {
-          text: '7. Logs Manage',
+          text: '📜 Logs Manage',
           callback_data: 'adm:logs',
           style: 'primary',
         },
-        {
-          text: '8. Set Rates',
-          callback_data: 'adm:rates',
-          style: 'success',
-        },
       ],
       [
         {
-          text: '9. Device Clusters',
+          text: '🛡️ Device Shield',
           callback_data: 'adm:clusters:0',
           style: 'danger',
         },
         {
-          text: '10. Gift Codes',
+          text: '🎁 Gift Codes',
           callback_data: 'adm:gifts',
           style: 'success',
         },
       ],
       [
+        {
+          text: '⚙️ Payout & Signup Rates',
+          callback_data: 'adm:rates',
+          style: 'primary',
+        },
         {
           text: '✖ Close Panel',
           callback_data: 'adm:close',

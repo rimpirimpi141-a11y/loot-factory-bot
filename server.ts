@@ -20,18 +20,68 @@ interface SimDevice {
   last_seen_at: number;
 }
 
+interface SimShakeLog {
+  id: number;
+  user_id: number;
+  reward_amount: number;
+  source: string;
+  created_at: number;
+}
+
+interface SimWithdrawal {
+  id: number;
+  user_id: number;
+  amount: number;
+  upi_id: string;
+  status: string;
+  created_at: number;
+  processed_at: number | null;
+}
+
+interface SimUserRecord {
+  device_hash: string | null;
+  channel_verified: boolean;
+  device_verified: boolean;
+  device_verified_at: number;
+  balance: number;
+  total_earned: number;
+  total_withdrawn: number;
+  referral_count: number;
+  upi_id: string | null;
+  shakes_balance: number;
+  total_shakes_used: number;
+  last_daily_shake_at: number;
+}
+
 const simDevices = new Map<string, SimDevice>();
-const simVerifiedUsers = new Map<
-  number,
-  {
-    device_hash: string | null;
-    channel_verified: boolean;
-    device_verified: boolean;
-    device_verified_at: number;
-    balance: number;
-  }
->();
+const simVerifiedUsers = new Map<number, SimUserRecord>();
+const simShakeLogs: SimShakeLog[] = [];
+const simWithdrawals: SimWithdrawal[] = [];
+let nextShakeLogId = 1;
+let nextWithdrawalId = 1;
 const requireReverifyEpoch = 0;
+
+function getOrCreateSimUser(uid: number): SimUserRecord {
+  let user = simVerifiedUsers.get(uid);
+  if (!user) {
+    user = {
+      device_hash: null,
+      channel_verified: true,
+      device_verified: uid === OWNER_ID,
+      device_verified_at: uid === OWNER_ID ? Math.floor(Date.now() / 1000) : 0,
+      balance: 0,
+      total_earned: 0,
+      total_withdrawn: 0,
+      referral_count: 0,
+      upi_id: null,
+      shakes_balance: 1,
+      total_shakes_used: 0,
+      last_daily_shake_at: 0,
+    };
+    simVerifiedUsers.set(uid, user);
+  }
+  return user;
+}
 
 function normalizeUserId(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
@@ -184,10 +234,20 @@ async function startServer() {
 
   app.use(express.json({ limit: '1mb' }));
 
-  app.options(['/api/verify-device', '/api/verify-status'], (req, res) => {
-    applyCorsHeaders(req, res);
-    res.status(204).end();
-  });
+  app.options(
+    [
+      '/api/verify-device',
+      '/api/verify-status',
+      '/api/miniapp/state',
+      '/api/miniapp/claim-daily',
+      '/api/shake-tree',
+      '/api/miniapp/withdraw',
+    ],
+    (req, res) => {
+      applyCorsHeaders(req, res);
+      res.status(204).end();
+    }
+  );
 
   app.get('/verify', (req, res) => {
     const uid = String(req.query.uid || '');
@@ -354,14 +414,16 @@ async function startServer() {
       return;
     }
 
-    const prevUser = simVerifiedUsers.get(resolvedUid);
-    const alreadyCredited = Boolean(prevUser?.device_verified);
+    const prevUser = getOrCreateSimUser(resolvedUid);
+    const alreadyCredited = Boolean(prevUser.device_verified);
     simVerifiedUsers.set(resolvedUid, {
+      ...prevUser,
       device_hash: hash,
       channel_verified: true,
       device_verified: true,
       device_verified_at: Math.floor(Date.now() / 1000),
-      balance: alreadyCredited ? prevUser!.balance : (prevUser?.balance ?? 0) + 5,
+      balance: alreadyCredited ? prevUser.balance : prevUser.balance + 5,
+      total_earned: alreadyCredited ? prevUser.total_earned : prevUser.total_earned + 5,
     });
 
     res.json({
@@ -386,6 +448,216 @@ async function startServer() {
         : !alreadyCredited
           ? 'Device Shield verified & ₹5 Signup Bonus credited!'
           : 'Device Shield verified successfully.',
+    });
+  });
+
+  app.post('/api/miniapp/state', (req, res) => {
+    applyCorsHeaders(req, res);
+    const { initData, uid, user_id } = req.body as {
+      initData?: string;
+      uid?: number | string;
+      user_id?: number | string;
+    };
+    const auth = resolveAuthenticatedUid(typeof initData === 'string' ? initData.trim() : '', user_id ?? uid);
+    if (!auth.ok || !auth.uid) {
+      res.status(auth.statusCode || 403).json({
+        ok: false,
+        status: 'invalid_init_data',
+        reason: auth.reason || 'missing_init_data',
+        error: auth.error || 'Open inside Santa\'s Gift Tree Telegram Mini App.',
+      });
+      return;
+    }
+
+    const userId = auth.uid;
+    const isOwner = userId === OWNER_ID;
+    const user = getOrCreateSimUser(userId);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const elapsed = user.last_daily_shake_at > 0 ? nowSec - user.last_daily_shake_at : 86400;
+    const dailyCooldownSeconds = Math.max(0, 86400 - elapsed);
+
+    res.json({
+      ok: true,
+      brand_name: "Santa's Gift Tree",
+      season_active: true,
+      maintenance: false,
+      owner_exempt: isOwner,
+      bot_username: 'SantasGiftTreeBot',
+      user: {
+        user_id: userId,
+        first_name: 'Friend',
+        username: null,
+        balance: user.balance,
+        total_earned: user.total_earned,
+        total_withdrawn: user.total_withdrawn,
+        referral_count: user.referral_count,
+        upi_id: user.upi_id,
+        shakes_balance: user.shakes_balance,
+        total_shakes_used: user.total_shakes_used,
+        last_daily_shake_at: user.last_daily_shake_at,
+        channel_verified: true,
+        raw_channel_verified: true,
+        device_verified: isOwner || user.device_verified,
+        device_hash: user.device_hash,
+        reverify_required: false,
+        is_banned: false,
+      },
+      force_channels: [],
+      missing_channels_count: 0,
+      settings: {
+        min_shake_reward: 3,
+        max_shake_reward: 5,
+        daily_bonus_shakes: 1,
+        refer_shakes: 1,
+        min_withdraw: 20,
+        signup_bonus: 5,
+        strict_device_mode: true,
+      },
+      daily_ready: dailyCooldownSeconds === 0,
+      daily_cooldown_seconds: dailyCooldownSeconds,
+      recent_shakes: simShakeLogs.filter((l) => l.user_id === userId).slice(0, 15),
+      recent_withdrawals: simWithdrawals.filter((w) => w.user_id === userId).slice(0, 15),
+    });
+  });
+
+  app.post('/api/miniapp/claim-daily', (req, res) => {
+    applyCorsHeaders(req, res);
+    const { initData, uid, user_id } = req.body as {
+      initData?: string;
+      uid?: number | string;
+      user_id?: number | string;
+    };
+    const auth = resolveAuthenticatedUid(typeof initData === 'string' ? initData.trim() : '', user_id ?? uid);
+    if (!auth.ok || !auth.uid) {
+      res.status(auth.statusCode || 403).json({ ok: false, reason: auth.reason, error: auth.error });
+      return;
+    }
+
+    const user = getOrCreateSimUser(auth.uid);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const elapsed = user.last_daily_shake_at > 0 ? nowSec - user.last_daily_shake_at : 86400;
+    if (elapsed < 86400) {
+      res.status(400).json({
+        ok: false,
+        reason: 'daily_cooldown',
+        cooldown_seconds: 86400 - elapsed,
+        error: 'Daily bonus already claimed.',
+      });
+      return;
+    }
+
+    user.shakes_balance += 1;
+    user.last_daily_shake_at = nowSec;
+    res.json({
+      ok: true,
+      added_shakes: 1,
+      shakes_balance: user.shakes_balance,
+      daily_ready: false,
+      daily_cooldown_seconds: 86400,
+    });
+  });
+
+  app.post('/api/shake-tree', (req, res) => {
+    applyCorsHeaders(req, res);
+    const { initData, uid, user_id } = req.body as {
+      initData?: string;
+      uid?: number | string;
+      user_id?: number | string;
+    };
+    const auth = resolveAuthenticatedUid(typeof initData === 'string' ? initData.trim() : '', user_id ?? uid);
+    if (!auth.ok || !auth.uid) {
+      res.status(auth.statusCode || 403).json({ ok: false, reason: auth.reason, error: auth.error });
+      return;
+    }
+
+    const user = getOrCreateSimUser(auth.uid);
+    if (user.shakes_balance < 1) {
+      res.status(400).json({ ok: false, reason: 'no_shakes', error: 'No shakes available.' });
+      return;
+    }
+
+    const rand = crypto.randomInt(300, 501);
+    const reward = Math.round(rand) / 100;
+    user.shakes_balance -= 1;
+    user.total_shakes_used += 1;
+    user.balance = Math.round((user.balance + reward) * 100) / 100;
+    user.total_earned = Math.round((user.total_earned + reward) * 100) / 100;
+
+    const log: SimShakeLog = {
+      id: nextShakeLogId++,
+      user_id: auth.uid,
+      reward_amount: reward,
+      source: 'tree_shake',
+      created_at: Math.floor(Date.now() / 1000),
+    };
+    simShakeLogs.unshift(log);
+
+    res.json({
+      ok: true,
+      log_id: log.id,
+      reward_amount: reward,
+      shakes_balance: user.shakes_balance,
+      total_shakes_used: user.total_shakes_used,
+      balance: user.balance,
+      total_earned: user.total_earned,
+      min_shake_reward: 3,
+      max_shake_reward: 5,
+      recent_shakes: simShakeLogs.filter((l) => l.user_id === auth.uid).slice(0, 15),
+    });
+  });
+
+  app.post('/api/miniapp/withdraw', (req, res) => {
+    applyCorsHeaders(req, res);
+    const { initData, uid, user_id, upi_id, amount } = req.body as {
+      initData?: string;
+      uid?: number | string;
+      user_id?: number | string;
+      upi_id?: string;
+      amount?: number | string;
+    };
+    const auth = resolveAuthenticatedUid(typeof initData === 'string' ? initData.trim() : '', user_id ?? uid);
+    if (!auth.ok || !auth.uid) {
+      res.status(auth.statusCode || 403).json({ ok: false, reason: auth.reason, error: auth.error });
+      return;
+    }
+
+    const upi = String(upi_id || '').trim();
+    const amt = Math.round(Number(amount) * 100) / 100;
+    if (!/^[a-zA-Z0-9.\-_]{2,}@[a-zA-Z]{2,}$/.test(upi)) {
+      res.status(400).json({ ok: false, reason: 'invalid_upi', error: 'Enter a valid UPI ID.' });
+      return;
+    }
+    if (!Number.isFinite(amt) || amt < 20) {
+      res.status(400).json({ ok: false, reason: 'below_min_withdraw', error: 'Minimum withdrawal is ₹20.' });
+      return;
+    }
+
+    const user = getOrCreateSimUser(auth.uid);
+    if (user.balance < amt) {
+      res.status(400).json({ ok: false, reason: 'insufficient_balance', error: 'Insufficient balance.' });
+      return;
+    }
+
+    user.upi_id = upi;
+    user.balance = Math.round((user.balance - amt) * 100) / 100;
+    const wd: SimWithdrawal = {
+      id: nextWithdrawalId++,
+      user_id: auth.uid,
+      amount: amt,
+      upi_id: upi,
+      status: 'pending',
+      created_at: Math.floor(Date.now() / 1000),
+      processed_at: null,
+    };
+    simWithdrawals.unshift(wd);
+
+    res.json({
+      ok: true,
+      withdrawal_id: wd.id,
+      balance: user.balance,
+      upi_id: upi,
+      recent_withdrawals: simWithdrawals.filter((w) => w.user_id === auth.uid).slice(0, 15),
+      message: `Withdrawal #${wd.id} for ₹${amt.toFixed(2)} submitted!`,
     });
   });
 

@@ -8,6 +8,7 @@ import {
   GiftCodeRow,
   LOCKED_LOGS_GROUP_ID,
   LOCKED_OWNER_ID,
+  ShakeLogRow,
   UserRow,
   WithdrawalRow,
 } from './types';
@@ -133,6 +134,9 @@ async function runSchemaBootstrap(
       is_banned INTEGER NOT NULL DEFAULT 0,
       pending_action TEXT,
       last_bonus_at INTEGER NOT NULL DEFAULT 0,
+      shakes_balance INTEGER NOT NULL DEFAULT 0,
+      total_shakes_used INTEGER NOT NULL DEFAULT 0,
+      last_daily_shake_at INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL DEFAULT (unixepoch()),
       last_seen_at INTEGER NOT NULL DEFAULT (unixepoch()),
       updated_at INTEGER NOT NULL DEFAULT (unixepoch())
@@ -203,6 +207,13 @@ async function runSchemaBootstrap(
       created_at INTEGER NOT NULL DEFAULT (unixepoch()),
       updated_at INTEGER NOT NULL DEFAULT (unixepoch())
     )`,
+    `CREATE TABLE IF NOT EXISTS shake_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      reward_amount REAL NOT NULL,
+      source TEXT NOT NULL DEFAULT 'tree_shake',
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
   ];
 
   for (const sql of ddlStatements) {
@@ -229,6 +240,9 @@ async function runSchemaBootstrap(
     ['is_banned', 'INTEGER DEFAULT 0'],
     ['pending_action', 'TEXT'],
     ['last_bonus_at', 'INTEGER DEFAULT 0'],
+    ['shakes_balance', 'INTEGER DEFAULT 0'],
+    ['total_shakes_used', 'INTEGER DEFAULT 0'],
+    ['last_daily_shake_at', 'INTEGER DEFAULT 0'],
     ['created_at', 'INTEGER'],
     ['last_seen_at', 'INTEGER'],
     ['updated_at', 'INTEGER'],
@@ -380,6 +394,12 @@ async function runSchemaBootstrap(
          ('refer_bonus', '5'),
          ('min_withdraw', '20'),
          ('daily_bonus', '1'),
+         ('min_shake_reward', '3'),
+         ('max_shake_reward', '5'),
+         ('daily_bonus_shakes', '1'),
+         ('refer_shakes', '1'),
+         ('tree_season_active', '1'),
+         ('bot_brand_name', 'Santa''s Gift Tree'),
          ('maintenance', '0'),
          ('verify_required', '1'),
          ('strict_device_mode', '1'),
@@ -407,6 +427,7 @@ async function runSchemaBootstrap(
     'CREATE INDEX IF NOT EXISTS idx_withdrawals_status_id ON withdrawals (status, id)',
     'CREATE INDEX IF NOT EXISTS idx_devices_cluster ON devices (account_count, last_seen_at)',
     'CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, id)',
+    'CREATE INDEX IF NOT EXISTS idx_shake_logs_user_id ON shake_logs (user_id, id)',
   ];
   for (const idx of indexStatements) {
     try {
@@ -494,6 +515,9 @@ function normalizeUserRow(raw: Record<string, unknown>): UserRow {
     is_banned: Number(raw.is_banned ?? 0) ? 1 : 0,
     pending_action: raw.pending_action != null ? String(raw.pending_action) : null,
     last_bonus_at: Number(raw.last_bonus_at ?? 0) || 0,
+    shakes_balance: Math.max(0, Math.trunc(Number(raw.shakes_balance ?? 0) || 0)),
+    total_shakes_used: Math.max(0, Math.trunc(Number(raw.total_shakes_used ?? 0) || 0)),
+    last_daily_shake_at: Number(raw.last_daily_shake_at ?? 0) || 0,
     created_at: createdAt,
     last_seen_at: lastSeenAt,
     updated_at: updatedAt,
@@ -531,11 +555,17 @@ async function detectSettingsMode(db: D1Database): Promise<'kv' | 'wide'> {
 
 export async function getSettings(db: D1Database, env: Env): Promise<BotSettings> {
   const defaults: BotSettings = {
-    welcome_bonus: 5,
-    signup_bonus: 5,
-    refer_bonus: 5,
+    welcome_bonus: 0,
+    signup_bonus: 0,
+    refer_bonus: 0,
     min_withdraw: 20,
     daily_bonus: 1,
+    min_shake_reward: 3,
+    max_shake_reward: 5,
+    daily_bonus_shakes: 1,
+    refer_shakes: 1,
+    tree_season_active: true,
+    bot_brand_name: "Santa's Gift Tree",
     maintenance: false,
     verify_required: true,
     strict_device_mode: true,
@@ -565,15 +595,31 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
       const rawBonus =
         map.get('signup_bonus') ?? map.get('welcome_bonus') ?? String(defaults.welcome_bonus);
       const parsedBonus = Number(rawBonus);
-      const bonusVal = Number.isFinite(parsedBonus) && parsedBonus >= 0 ? parsedBonus : 5;
+      const bonusVal = Number.isFinite(parsedBonus) && parsedBonus >= 0 ? parsedBonus : 0;
       const reverifyEpoch = Math.max(0, Math.trunc(Number(map.get('require_reverify_epoch') ?? 0) || 0));
+
+      const rawMinShake = Number(map.get('min_shake_reward') ?? defaults.min_shake_reward);
+      const minShake = Number.isFinite(rawMinShake) && rawMinShake >= 0.5 ? rawMinShake : 3;
+      const rawMaxShake = Number(map.get('max_shake_reward') ?? defaults.max_shake_reward);
+      const maxShake = Math.max(minShake, Number.isFinite(rawMaxShake) ? rawMaxShake : 5);
+      const rawDailyShakes = Math.trunc(Number(map.get('daily_bonus_shakes') ?? defaults.daily_bonus_shakes));
+      const dailyShakes = Math.min(3, Math.max(1, Number.isFinite(rawDailyShakes) ? rawDailyShakes : 1));
+      const rawReferShakes = Math.trunc(Number(map.get('refer_shakes') ?? defaults.refer_shakes));
+      const referShakes = Math.max(0, Number.isFinite(rawReferShakes) ? rawReferShakes : 1);
+      const brandName = (map.get('bot_brand_name') || defaults.bot_brand_name).trim() || defaults.bot_brand_name;
 
       return {
         welcome_bonus: bonusVal,
         signup_bonus: bonusVal,
-        refer_bonus: Number(map.get('refer_bonus') ?? defaults.refer_bonus) || 5,
-        min_withdraw: Number(map.get('min_withdraw') ?? defaults.min_withdraw) || 20,
+        refer_bonus: Number(map.get('refer_bonus') ?? defaults.refer_bonus) || 0,
+        min_withdraw: Math.max(1, Number(map.get('min_withdraw') ?? defaults.min_withdraw) || 20),
         daily_bonus: Number(map.get('daily_bonus') ?? defaults.daily_bonus) || 1,
+        min_shake_reward: minShake,
+        max_shake_reward: maxShake,
+        daily_bonus_shakes: dailyShakes,
+        refer_shakes: referShakes,
+        tree_season_active: (map.get('tree_season_active') ?? '1') !== '0',
+        bot_brand_name: brandName,
         maintenance: (map.get('maintenance') ?? '0') === '1',
         verify_required: (map.get('verify_required') ?? '1') !== '0',
         strict_device_mode: (map.get('strict_device_mode') ?? '1') !== '0',
@@ -589,15 +635,26 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
       .first<Record<string, unknown>>();
     if (!row) return defaults;
     const rawBonus = Number(row.signup_bonus ?? row.welcome_bonus ?? defaults.welcome_bonus);
-    const bonusVal = Number.isFinite(rawBonus) && rawBonus >= 0 ? rawBonus : 5;
+    const bonusVal = Number.isFinite(rawBonus) && rawBonus >= 0 ? rawBonus : 0;
     const reverifyEpoch = Math.max(0, Math.trunc(Number(row.require_reverify_epoch ?? 0) || 0));
+
+    const minShake = Math.max(0.5, Number(row.min_shake_reward ?? defaults.min_shake_reward) || 3);
+    const maxShake = Math.max(minShake, Number(row.max_shake_reward ?? defaults.max_shake_reward) || 5);
+    const dailyShakes = Math.min(3, Math.max(1, Math.trunc(Number(row.daily_bonus_shakes ?? 1) || 1)));
+    const referShakes = Math.max(0, Math.trunc(Number(row.refer_shakes ?? 1) || 1));
 
     return {
       welcome_bonus: bonusVal,
       signup_bonus: bonusVal,
-      refer_bonus: Number(row.refer_bonus ?? defaults.refer_bonus) || 5,
-      min_withdraw: Number(row.min_withdraw ?? defaults.min_withdraw) || 20,
+      refer_bonus: Number(row.refer_bonus ?? defaults.refer_bonus) || 0,
+      min_withdraw: Math.max(1, Number(row.min_withdraw ?? defaults.min_withdraw) || 20),
       daily_bonus: Number(row.daily_bonus ?? defaults.daily_bonus) || 1,
+      min_shake_reward: minShake,
+      max_shake_reward: maxShake,
+      daily_bonus_shakes: dailyShakes,
+      refer_shakes: referShakes,
+      tree_season_active: Number(row.tree_season_active ?? 1) !== 0,
+      bot_brand_name: String(row.bot_brand_name || defaults.bot_brand_name).trim(),
       maintenance: Number(row.maintenance ?? 0) === 1,
       verify_required: Number(row.verify_required ?? 1) !== 0,
       strict_device_mode: Number(row.strict_device_mode ?? 1) !== 0,
@@ -686,6 +743,12 @@ export async function updateSetting(
     'refer_bonus',
     'min_withdraw',
     'daily_bonus',
+    'min_shake_reward',
+    'max_shake_reward',
+    'daily_bonus_shakes',
+    'refer_shakes',
+    'tree_season_active',
+    'bot_brand_name',
     'maintenance',
     'verify_required',
     'strict_device_mode',
@@ -1026,10 +1089,11 @@ export async function getActiveForceChannels(
 }
 
 /**
- * Idempotent Verification Reward Engine:
- * Credits `signup_bonus` (synced with `welcome_bonus`) to the user and `refer_bonus`
- * to the referrer ONLY AFTER BOTH `channel_verified === 1` AND `device_verified === 1`.
- * Uses atomic conditional UPDATE with COALESCE guards so legacy NULLs never break locks.
+ * Idempotent Verification Reward Engine (Christmas Seasonal Edition):
+ * - Credits optional `signup_bonus` (if > 0) to the newly verified user.
+ * - Awards `refer_shakes` (+1 Tree Shake by default, NOT instant cash!) to the
+ *   referrer's `shakes_balance` so they open the Mini App & shake the tree to win cash.
+ * - Runs atomically ONLY after BOTH `channel_verified === 1` AND `device_verified === 1`.
  */
 export async function tryCreditVerificationRewards(
   db: D1Database,
@@ -1040,6 +1104,8 @@ export async function tryCreditVerificationRewards(
   signupAmount: number;
   referCreditedNow: boolean;
   referAmount: number;
+  referShakesCreditedNow: boolean;
+  referShakesAmount: number;
   referrerId: number | null;
 }> {
   const settings = await getSettings(db, env);
@@ -1051,6 +1117,8 @@ export async function tryCreditVerificationRewards(
       signupAmount: 0,
       referCreditedNow: false,
       referAmount: 0,
+      referShakesCreditedNow: false,
+      referShakesAmount: 0,
       referrerId: null,
     };
   }
@@ -1061,6 +1129,8 @@ export async function tryCreditVerificationRewards(
       signupAmount: 0,
       referCreditedNow: false,
       referAmount: 0,
+      referShakesCreditedNow: false,
+      referShakesAmount: 0,
       referrerId: user.referred_by,
     };
   }
@@ -1096,8 +1166,9 @@ export async function tryCreditVerificationRewards(
       .run();
   }
 
-  let referCreditedNow = false;
-  if (user.referred_by && user.referred_by !== userId && settings.refer_bonus > 0) {
+  let referShakesCreditedNow = false;
+  const referShakesQty = Math.max(0, Math.trunc(settings.refer_shakes));
+  if (user.referred_by && user.referred_by !== userId && referShakesQty > 0) {
     const lockRefer = await db
       .prepare(
         `UPDATE users
@@ -1116,23 +1187,24 @@ export async function tryCreditVerificationRewards(
       const creditRef = await db
         .prepare(
           `UPDATE users
-           SET balance = COALESCE(balance, 0) + ?,
-               total_earned = COALESCE(total_earned, 0) + ?,
+           SET shakes_balance = COALESCE(shakes_balance, 0) + ?,
                referral_count = COALESCE(referral_count, 0) + 1,
                updated_at = unixepoch()
            WHERE user_id = ? AND COALESCE(is_banned, 0) = 0`
         )
-        .bind(settings.refer_bonus, settings.refer_bonus, user.referred_by)
+        .bind(referShakesQty, user.referred_by)
         .run();
-      referCreditedNow = (creditRef.meta?.changes ?? 0) === 1;
+      referShakesCreditedNow = (creditRef.meta?.changes ?? 0) === 1;
     }
   }
 
   return {
     signupCreditedNow,
     signupAmount: signupCreditedNow ? settings.signup_bonus : 0,
-    referCreditedNow,
-    referAmount: referCreditedNow ? settings.refer_bonus : 0,
+    referCreditedNow: referShakesCreditedNow,
+    referAmount: 0,
+    referShakesCreditedNow,
+    referShakesAmount: referShakesCreditedNow ? referShakesQty : 0,
     referrerId: user.referred_by,
   };
 }
@@ -1752,4 +1824,216 @@ export async function getLatestBroadcastJob(
   return db
     .prepare('SELECT * FROM broadcast_jobs ORDER BY id DESC LIMIT 1')
     .first<BroadcastJobRow>();
+}
+
+/**
+ * Cryptographically fair random reward strictly clamped between [min, max] (2 decimal places).
+ */
+export function rollFairShakeReward(minReward: number, maxReward: number): number {
+  const safeMin = Math.max(0.5, Number.isFinite(minReward) ? minReward : 3);
+  const safeMax = Math.max(safeMin, Number.isFinite(maxReward) ? maxReward : safeMin);
+  if (safeMax <= safeMin) {
+    return Math.round(safeMin * 100) / 100;
+  }
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  const unit = buf[0] / 0xffffffff;
+  const raw = safeMin + unit * (safeMax - safeMin);
+  const rounded = Math.round(raw * 100) / 100;
+  return Math.min(safeMax, Math.max(safeMin, rounded));
+}
+
+/**
+ * Atomically claims daily bonus shakes (24h cooldown via `last_daily_shake_at`).
+ * Strictly respects `daily_bonus_shakes` (clamped 1..3).
+ */
+export async function claimDailyBonusShakes(
+  db: D1Database,
+  env: Env,
+  userId: number
+): Promise<{
+  ok: boolean;
+  addedShakes?: number;
+  shakesBalance?: number;
+  cooldownSeconds?: number;
+  error?: string;
+}> {
+  await ensureSchema(db);
+  const settings = await getSettings(db, env);
+  const user = await getUser(db, userId);
+  if (!user || user.is_banned === 1) {
+    return { ok: false, error: 'Account unavailable.' };
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const cooldown = 86400;
+  const lastClaim = Number(user.last_daily_shake_at || 0);
+  if (lastClaim > 0 && now - lastClaim < cooldown) {
+    return {
+      ok: false,
+      cooldownSeconds: cooldown - (now - lastClaim),
+      error: 'Daily gift shakes already claimed. Come back after cooldown.',
+    };
+  }
+
+  const qty = Math.min(3, Math.max(1, Math.trunc(settings.daily_bonus_shakes || 1)));
+  const threshold = now - cooldown;
+
+  const updateRes = await db
+    .prepare(
+      `UPDATE users
+       SET shakes_balance = COALESCE(shakes_balance, 0) + ?,
+           last_daily_shake_at = ?,
+           updated_at = unixepoch()
+       WHERE user_id = ?
+         AND COALESCE(is_banned, 0) = 0
+         AND COALESCE(last_daily_shake_at, 0) <= ?`
+    )
+    .bind(qty, now, userId, threshold)
+    .run();
+
+  if ((updateRes.meta?.changes ?? 0) !== 1) {
+    return { ok: false, error: 'Daily bonus already claimed.' };
+  }
+
+  const updated = await getUser(db, userId);
+  return {
+    ok: true,
+    addedShakes: qty,
+    shakesBalance: updated?.shakes_balance ?? user.shakes_balance + qty,
+    cooldownSeconds: cooldown,
+  };
+}
+
+/**
+ * Race-free atomic Christmas Tree shake:
+ * 1. Conditionally decrements `shakes_balance` FIRST (`WHERE shakes_balance >= 1`).
+ * 2. Rolls fair reward strictly inside `[min_shake_reward, max_shake_reward]`.
+ * 3. Atomically credits `users.balance` & inserts into `shake_logs` via `db.batch(...)`.
+ */
+export async function shakeChristmasTree(
+  db: D1Database,
+  env: Env,
+  userId: number,
+  source = 'tree_shake'
+): Promise<{
+  ok: boolean;
+  rewardAmount?: number;
+  logId?: number;
+  shakesBalance?: number;
+  totalShakesUsed?: number;
+  balance?: number;
+  totalEarned?: number;
+  minReward?: number;
+  maxReward?: number;
+  error?: string;
+}> {
+  await ensureSchema(db);
+  const settings = await getSettings(db, env);
+  const minReward = Math.max(0.5, settings.min_shake_reward);
+  const maxReward = Math.max(minReward, settings.max_shake_reward);
+
+  const decRes = await db
+    .prepare(
+      `UPDATE users
+       SET shakes_balance = COALESCE(shakes_balance, 0) - 1,
+           total_shakes_used = COALESCE(total_shakes_used, 0) + 1,
+           updated_at = unixepoch()
+       WHERE user_id = ?
+         AND COALESCE(is_banned, 0) = 0
+         AND COALESCE(shakes_balance, 0) >= 1`
+    )
+    .bind(userId)
+    .run();
+
+  if ((decRes.meta?.changes ?? 0) !== 1) {
+    return { ok: false, error: 'No shakes remaining! Claim your daily bonus or invite a friend for +1 Shake.' };
+  }
+
+  const rewardAmount = rollFairShakeReward(minReward, maxReward);
+
+  try {
+    const batchRes = await db.batch([
+      db
+        .prepare(
+          `UPDATE users
+           SET balance = COALESCE(balance, 0) + ?,
+               total_earned = COALESCE(total_earned, 0) + ?,
+               updated_at = unixepoch()
+           WHERE user_id = ?`
+        )
+        .bind(rewardAmount, rewardAmount, userId),
+      db
+        .prepare(
+          `INSERT INTO shake_logs (user_id, reward_amount, source, created_at)
+           VALUES (?, ?, ?, unixepoch())`
+        )
+        .bind(userId, rewardAmount, source),
+    ]);
+
+    const logId = Number(batchRes[1]?.meta?.last_row_id ?? 0);
+    const updated = await getUser(db, userId);
+
+    return {
+      ok: true,
+      rewardAmount,
+      logId,
+      shakesBalance: updated?.shakes_balance ?? 0,
+      totalShakesUsed: updated?.total_shakes_used ?? 0,
+      balance: updated?.balance ?? 0,
+      totalEarned: updated?.total_earned ?? 0,
+      minReward,
+      maxReward,
+    };
+  } catch (err) {
+    // Refund the shake if batch write fails unexpectedly
+    await db
+      .prepare(
+        `UPDATE users
+         SET shakes_balance = COALESCE(shakes_balance, 0) + 1,
+             total_shakes_used = MAX(0, COALESCE(total_shakes_used, 0) - 1),
+             updated_at = unixepoch()
+         WHERE user_id = ?`
+      )
+      .bind(userId)
+      .run();
+    throw err;
+  }
+}
+
+export async function getRecentShakeLogs(
+  db: D1Database,
+  userId: number,
+  limit = 15
+): Promise<ShakeLogRow[]> {
+  await ensureSchema(db);
+  const rows = await db
+    .prepare(
+      `SELECT id, user_id, reward_amount, source, created_at
+       FROM shake_logs
+       WHERE user_id = ?
+       ORDER BY id DESC
+       LIMIT ?`
+    )
+    .bind(userId, limit)
+    .all<ShakeLogRow>();
+  return rows.results || [];
+}
+
+export async function getRecentWithdrawals(
+  db: D1Database,
+  userId: number,
+  limit = 15
+): Promise<WithdrawalRow[]> {
+  await ensureSchema(db);
+  const rows = await db
+    .prepare(
+      `SELECT * FROM withdrawals
+       WHERE user_id = ?
+       ORDER BY id DESC
+       LIMIT ?`
+    )
+    .bind(userId, limit)
+    .all<WithdrawalRow>();
+  return rows.results || [];
 }

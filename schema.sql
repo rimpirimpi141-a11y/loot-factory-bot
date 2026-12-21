@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS users (
   is_banned INTEGER NOT NULL DEFAULT 0,
   pending_action TEXT,
   last_bonus_at INTEGER NOT NULL DEFAULT 0,
+  shakes_balance INTEGER NOT NULL DEFAULT 0,
+  total_shakes_used INTEGER NOT NULL DEFAULT 0,
+  last_daily_shake_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   last_seen_at INTEGER NOT NULL DEFAULT (unixepoch()),
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
@@ -107,20 +110,35 @@ CREATE TABLE IF NOT EXISTS broadcast_jobs (
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
--- Helpful non-destructive indexes for broadcast cursor, clusters, and queues
+CREATE TABLE IF NOT EXISTS shake_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  reward_amount REAL NOT NULL,
+  source TEXT NOT NULL DEFAULT 'tree_shake',
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Helpful non-destructive indexes for broadcast cursor, clusters, shakes, and queues
 CREATE INDEX IF NOT EXISTS idx_users_banned_id ON users (is_banned, user_id);
 CREATE INDEX IF NOT EXISTS idx_users_device_hash ON users (device_hash);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_status_id ON withdrawals (status, id);
 CREATE INDEX IF NOT EXISTS idx_devices_cluster ON devices (account_count, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, id);
+CREATE INDEX IF NOT EXISTS idx_shake_logs_user_id ON shake_logs (user_id, id);
 
 -- Safe seed defaults (INSERT OR IGNORE never overwrites live production config)
 INSERT OR IGNORE INTO settings (key, value) VALUES
-  ('welcome_bonus', '5'),
-  ('signup_bonus', '5'),
-  ('refer_bonus', '5'),
+  ('welcome_bonus', '0'),
+  ('signup_bonus', '0'),
+  ('refer_bonus', '0'),
   ('min_withdraw', '20'),
   ('daily_bonus', '1'),
+  ('min_shake_reward', '3'),
+  ('max_shake_reward', '5'),
+  ('daily_bonus_shakes', '1'),
+  ('refer_shakes', '1'),
+  ('tree_season_active', '1'),
+  ('bot_brand_name', 'Santa''s Gift Tree'),
   ('maintenance', '0'),
   ('verify_required', '1'),
   ('strict_device_mode', '1'),

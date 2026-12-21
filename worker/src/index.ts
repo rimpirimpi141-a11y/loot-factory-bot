@@ -14,6 +14,12 @@ import {
   handleMyChatMemberUpdate,
 } from './handlers/chatMember';
 import {
+  handlePostClaimDailyShakes,
+  handlePostMiniAppState,
+  handlePostMiniAppWithdraw,
+  handlePostShakeTree,
+} from './handlers/miniapp';
+import {
   handleStartCommand,
   handleUserCallback,
   handleUserTextAction,
@@ -25,6 +31,15 @@ import {
   handlePostVerifyStatus,
 } from './handlers/verify';
 import { Env, TelegramUpdate } from './types';
+
+const CORS_POST_PATHS = new Set([
+  '/api/verify-device',
+  '/api/verify-status',
+  '/api/miniapp/state',
+  '/api/miniapp/claim-daily',
+  '/api/shake-tree',
+  '/api/miniapp/withdraw',
+]);
 
 export default {
   async fetch(
@@ -43,7 +58,7 @@ export default {
       });
       return Response.json({
         ok: true,
-        service: env.BOT_NAME || 'Loot Factory',
+        service: env.BOT_NAME || "Santa's Gift Tree",
         ownerId: getOwnerId(env),
         schemaReady: schema.ok,
         routes: [
@@ -51,6 +66,10 @@ export default {
           '/verify',
           '/api/verify-status',
           '/api/verify-device',
+          '/api/miniapp/state',
+          '/api/miniapp/claim-daily',
+          '/api/shake-tree',
+          '/api/miniapp/withdraw',
           '/internal/broadcast-tick',
         ],
       });
@@ -62,10 +81,7 @@ export default {
     }
 
     // 3. CORS Preflight for cross-origin Mini App -> Worker calls
-    if (
-      request.method === 'OPTIONS' &&
-      (pathname === '/api/verify-device' || pathname === '/api/verify-status')
-    ) {
+    if (request.method === 'OPTIONS' && CORS_POST_PATHS.has(pathname)) {
       return handleOptionsVerify(request);
     }
 
@@ -85,6 +101,39 @@ export default {
         ownerId: getOwnerId(env),
       });
       return handlePostVerifyDevice(request, env);
+    }
+
+    // 5b. Christmas Mini App APIs (State, Daily Bonus Shakes, Shake Tree, Withdraw)
+    if (request.method === 'POST' && pathname === '/api/miniapp/state') {
+      await ensureSchema(env.DB, {
+        logsGroupId: getDefaultLogsGroupId(env),
+        ownerId: getOwnerId(env),
+      });
+      return handlePostMiniAppState(request, env);
+    }
+
+    if (request.method === 'POST' && pathname === '/api/miniapp/claim-daily') {
+      await ensureSchema(env.DB, {
+        logsGroupId: getDefaultLogsGroupId(env),
+        ownerId: getOwnerId(env),
+      });
+      return handlePostClaimDailyShakes(request, env);
+    }
+
+    if (request.method === 'POST' && pathname === '/api/shake-tree') {
+      await ensureSchema(env.DB, {
+        logsGroupId: getDefaultLogsGroupId(env),
+        ownerId: getOwnerId(env),
+      });
+      return handlePostShakeTree(request, env);
+    }
+
+    if (request.method === 'POST' && pathname === '/api/miniapp/withdraw') {
+      await ensureSchema(env.DB, {
+        logsGroupId: getDefaultLogsGroupId(env),
+        ownerId: getOwnerId(env),
+      });
+      return handlePostMiniAppWithdraw(request, env);
     }
 
     // 5. Internal Self-Chaining Broadcast Cursor Tick

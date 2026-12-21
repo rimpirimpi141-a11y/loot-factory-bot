@@ -1,832 +1,975 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Check,
   Copy,
+  ExternalLink,
+  Gift,
   Lock,
-  ShieldAlert,
-  ShieldCheck,
-  ShieldX,
+  RefreshCw,
+  Share2,
+  Snowflake,
+  Trees,
+  Users,
+  Wallet,
 } from 'lucide-react';
+import { ChristmasTreeScene, type TreeStage } from './components/ChristmasTreeScene';
+import { DeviceShieldGate } from './components/DeviceShieldGate';
+import { Snowfall } from './components/Snowfall';
+import type { MiniAppState } from './types';
+import { resolveApiBase } from './utils/deviceShield';
 
-interface TelegramWebApp {
-  initData?: string;
-  initDataUnsafe?: {
-    user?: {
-      id?: number;
-      first_name?: string;
-      username?: string;
-    };
-  };
-  ready: () => void;
-  expand: () => void;
-  close: () => void;
+type TabKey = 'home' | 'refer' | 'wallet';
+
+function formatCountdown(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
-declare global {
-  interface Window {
-    Telegram?: {
-      WebApp?: TelegramWebApp;
-    };
-  }
-}
-
-type VerifyStatusCode =
-  | 'verified'
-  | 'flagged_clone'
-  | 'banned_device'
-  | 'invalid_init_data';
-
-interface DeviceSignals {
-  userAgent: string;
-  platform: string;
-  vendor: string;
-  screen: {
-    width: number;
-    height: number;
-    colorDepth: number;
-    pixelRatio: number;
-  };
-  timezone: string;
-  language: string;
-  hardwareConcurrency: number;
-  deviceMemory: number;
-  maxTouchPoints: number;
-  webdriver: boolean;
-  canvasFingerprint: string;
-  webglVendor: string;
-  webglRenderer: string;
-  audioFingerprint: string;
-  persistenceToken: string;
-}
-
-const DEFAULT_WORKER_API_BASE =
-  'https://loot-factory-bot.rimpirimpi141.workers.dev';
-
-function resolveApiBase(): string {
-  const override = (
-    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
-      ?.VITE_API_BASE_URL || ''
-  )
-    .trim()
-    .replace(/\/$/, '');
-  if (override) return override;
-  const host = window.location.hostname.toLowerCase();
-  if (host === 'localhost' || host === '127.0.0.1') {
-    return '';
-  }
-  return DEFAULT_WORKER_API_BASE;
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const bytes = new TextEncoder().encode(input);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-function renderCanvasFingerprint(): string {
+function formatDate(unixSec: number): string {
+  if (!unixSec) return 'Just now';
   try {
-    const canvas = document.createElement('canvas');
-    canvas.width = 240;
-    canvas.height = 60;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return 'no-canvas';
-    ctx.textBaseline = 'top';
-    ctx.fillStyle = '#0F1522';
-    ctx.fillRect(0, 0, 240, 60);
-    ctx.fillStyle = '#10B981';
-    ctx.font = '14px sans-serif';
-    ctx.fillText('LootFactory::Shield#9.4', 10, 12);
-    ctx.strokeStyle = '#38BDF8';
-    ctx.beginPath();
-    ctx.arc(195, 30, 16, 0, Math.PI * 1.65);
-    ctx.stroke();
-    return canvas.toDataURL();
+    return new Date(unixSec * 1000).toLocaleDateString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
   } catch {
-    return 'canvas-blocked';
+    return 'Recent';
   }
-}
-
-function getWebglInfo(): { vendor: string; renderer: string } {
-  try {
-    const canvas = document.createElement('canvas');
-    const gl = (canvas.getContext('webgl') ||
-      canvas.getContext('experimental-webgl')) as WebGLRenderingContext | null;
-    if (!gl) return { vendor: 'no-webgl', renderer: 'no-webgl' };
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const vendor = ext
-      ? String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) || '')
-      : String(gl.getParameter(gl.VENDOR) || '');
-    const renderer = ext
-      ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '')
-      : String(gl.getParameter(gl.RENDERER) || '');
-    return {
-      vendor: vendor || 'unknown',
-      renderer: renderer || 'unknown',
-    };
-  } catch {
-    return { vendor: 'webgl-blocked', renderer: 'webgl-blocked' };
-  }
-}
-
-function getAudioFingerprint(): Promise<string> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (val: string) => {
-      if (!settled) {
-        settled = true;
-        resolve(val);
-      }
-    };
-    const timer = window.setTimeout(() => finish('audio-timeout'), 650);
-    try {
-      const Ctx =
-        window.OfflineAudioContext ||
-        (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
-          .webkitOfflineAudioContext;
-      if (!Ctx) {
-        window.clearTimeout(timer);
-        finish('no-audio');
-        return;
-      }
-      const ctx = new Ctx(1, 44100, 44100);
-      const osc = ctx.createOscillator();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(10000, ctx.currentTime);
-      const comp = ctx.createDynamicsCompressor();
-      comp.threshold.setValueAtTime(-50, ctx.currentTime);
-      comp.knee.setValueAtTime(40, ctx.currentTime);
-      comp.ratio.setValueAtTime(12, ctx.currentTime);
-      comp.attack.setValueAtTime(0, ctx.currentTime);
-      comp.release.setValueAtTime(0.25, ctx.currentTime);
-      osc.connect(comp);
-      comp.connect(ctx.destination);
-      osc.start(0);
-      ctx
-        .startRendering()
-        .then((buf) => {
-          window.clearTimeout(timer);
-          const data = buf.getChannelData(0);
-          let sum = 0;
-          for (let i = 4500; i < 5000; i++) {
-            sum += Math.abs(data[i] || 0);
-          }
-          finish(sum.toFixed(6));
-        })
-        .catch(() => {
-          window.clearTimeout(timer);
-          finish('audio-blocked');
-        });
-    } catch {
-      window.clearTimeout(timer);
-      finish('audio-error');
-    }
-  });
-}
-
-function readIdbToken(): Promise<string> {
-  return new Promise((resolve) => {
-    try {
-      if (!window.indexedDB) {
-        resolve('');
-        return;
-      }
-      const req = indexedDB.open('lf_shield_db', 1);
-      req.onupgradeneeded = () => {
-        if (!req.result.objectStoreNames.contains('tokens')) {
-          req.result.createObjectStore('tokens');
-        }
-      };
-      req.onsuccess = () => {
-        try {
-          const tx = req.result.transaction('tokens', 'readonly');
-          const getReq = tx.objectStore('tokens').get('lf_device_token');
-          getReq.onsuccess = () =>
-            resolve(typeof getReq.result === 'string' ? getReq.result : '');
-          getReq.onerror = () => resolve('');
-        } catch {
-          resolve('');
-        }
-      };
-      req.onerror = () => resolve('');
-    } catch {
-      resolve('');
-    }
-  });
-}
-
-function writeIdbToken(token: string): void {
-  try {
-    if (!window.indexedDB) return;
-    const req = indexedDB.open('lf_shield_db', 1);
-    req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains('tokens')) {
-        req.result.createObjectStore('tokens');
-      }
-    };
-    req.onsuccess = () => {
-      try {
-        const tx = req.result.transaction('tokens', 'readwrite');
-        tx.objectStore('tokens').put(token, 'lf_device_token');
-      } catch {
-        // Ignore storage restrictions in private WebViews
-      }
-    };
-  } catch {
-    // Ignore storage restrictions in private WebViews
-  }
-}
-
-async function getPersistenceToken(): Promise<string> {
-  let lsToken = '';
-  try {
-    lsToken = localStorage.getItem('lf_device_token') || '';
-  } catch {
-    // Ignore
-  }
-  const idbToken = await readIdbToken();
-  let token = lsToken || idbToken;
-  if (!token) {
-    const rnd = new Uint8Array(16);
-    crypto.getRandomValues(rnd);
-    token = Array.from(rnd)
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  }
-  try {
-    if (lsToken !== token) localStorage.setItem('lf_device_token', token);
-  } catch {
-    // Ignore
-  }
-  if (idbToken !== token) writeIdbToken(token);
-  return token;
 }
 
 export default function App() {
   const [initData, setInitData] = useState<string>('');
-  const [uid, setUid] = useState<string>('');
-  const [signals, setSignals] = useState<DeviceSignals | null>(null);
-  const [deviceHash, setDeviceHash] = useState<string>('');
-  const [copied, setCopied] = useState<boolean>(false);
-  const [scanning, setScanning] = useState<boolean>(true);
-  const [submitting, setSubmitting] = useState<boolean>(false);
-  const [channelVerified, setChannelVerified] = useState<boolean>(false);
-  const [channelLabel, setChannelLabel] = useState<string>('Checking...');
-  const [deviceStepState, setDeviceStepState] = useState<
-    'idle' | 'ok' | 'warn' | 'err'
-  >('idle');
-  const [deviceStepLabel, setDeviceStepLabel] = useState<string>('Scanning...');
-  const [result, setResult] = useState<{
-    kind: 'ok' | 'warn' | 'err';
-    status: VerifyStatusCode;
-    title: string;
-    message: string;
-    accountCount?: number;
-  } | null>(null);
+  const [bootChecked, setBootChecked] = useState<boolean>(false);
+  const [loadingState, setLoadingState] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string>('');
+  const [appState, setAppState] = useState<MiniAppState | null>(null);
+  const [activeTab, setActiveTab] = useState<TabKey>('home');
+
+  // Tree Shake interaction state
+  const [treeStage, setTreeStage] = useState<TreeStage>('idle');
+  const [droppedReward, setDroppedReward] = useState<number | null>(null);
+  const [pendingBalance, setPendingBalance] = useState<number | null>(null);
+  const [shakeBusy, setShakeBusy] = useState(false);
+  const [actionToast, setActionToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [dailyBusy, setDailyBusy] = useState(false);
+
+  // Refer & Earn copy state
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  // Wallet withdrawal form state
+  const [upiInput, setUpiInput] = useState('');
+  const [amountInput, setAmountInput] = useState('');
+  const [withdrawBusy, setWithdrawBusy] = useState(false);
+  const [withdrawNotice, setWithdrawNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
+    setActionToast({ kind, text });
+    window.setTimeout(() => {
+      setActionToast((prev) => (prev?.text === text ? null : prev));
+    }, 3200);
+  }, []);
+
+  const fetchMiniAppState = useCallback(async (rawInitData: string, explicitUid?: number) => {
+    setLoadingState(true);
+    setLoadError('');
+    try {
+      const apiBase = resolveApiBase();
+      const res = await fetch(`${apiBase}/api/miniapp/state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          initData: rawInitData,
+          uid: explicitUid,
+          user_id: explicitUid,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<MiniAppState> & {
+        error?: string;
+        reason?: string;
+      };
+      if (!res.ok || !data.ok || !data.user || !data.settings) {
+        const msg = data.error || `Failed to load (${res.status})`;
+        setLoadError(`HTTP ${res.status}: ${msg}`);
+        setAppState(null);
+        return;
+      }
+      setAppState(data as MiniAppState);
+      if (data.user.upi_id) {
+        setUpiInput((prev) => prev || data.user!.upi_id || '');
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to reach server.');
+    } finally {
+      setLoadingState(false);
+    }
+  }, []);
 
   useEffect(() => {
     const tg = window.Telegram?.WebApp;
-    const rawInitData =
-      typeof tg?.initData === 'string' ? tg.initData.trim() : '';
+    const rawInitData = typeof tg?.initData === 'string' ? tg.initData.trim() : '';
 
     if (!rawInitData) {
       setInitData('');
-      setScanning(false);
+      setBootChecked(true);
       return;
     }
 
     tg?.ready();
     tg?.expand();
     setInitData(rawInitData);
+    setBootChecked(true);
 
     const params = new URLSearchParams(window.location.search);
     const tgUid = tg?.initDataUnsafe?.user?.id
-      ? String(tg.initDataUnsafe.user.id)
-      : '';
-    const resolvedUid =
-      tgUid || (params.get('uid') || '').replace(/[^0-9]/g, '');
-    setUid(resolvedUid);
+      ? Math.trunc(Number(tg.initDataUnsafe.user.id))
+      : undefined;
+    const urlUidRaw = (params.get('uid') || '').replace(/[^0-9]/g, '');
+    const resolvedUid = tgUid || (urlUidRaw ? Math.trunc(Number(urlUidRaw)) : undefined);
 
-    let cancelled = false;
+    void fetchMiniAppState(rawInitData, resolvedUid);
+  }, [fetchMiniAppState]);
 
-    // Fetch live bot verification status directly from Cloudflare Worker D1 API
-    (async () => {
-      try {
-        const apiBase = resolveApiBase();
-        const numericUid = resolvedUid ? Math.trunc(Number(resolvedUid)) : undefined;
-        const res = await fetch(`${apiBase}/api/verify-status`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            initData: rawInitData,
-            uid: numericUid,
-            user_id: numericUid,
-          }),
-        });
-        if (!res.ok) {
-          if (!cancelled) setChannelLabel('Pending in bot');
-          return;
-        }
-        const data = await res.json();
-        if (!cancelled) {
-          const joined = Boolean(data.channel_verified);
-          setChannelVerified(joined);
-          setChannelLabel(joined ? 'Joined & synced' : 'Pending in bot');
-          if (data.reverify_required) {
-            setDeviceStepState('warn');
-            setDeviceStepLabel('Re-verify required');
-          } else if (data.verified === true || data.device_verified === true) {
-            setDeviceStepState('ok');
-            setDeviceStepLabel('Previously verified');
-          }
-        }
-      } catch {
-        if (!cancelled) setChannelLabel('Sync pending');
-      }
-    })();
-
-    // Collect strict ~99% hardware/browser/GPU/audio/persistence signals
-    (async () => {
-      const canvasRaw = renderCanvasFingerprint();
-      const canvasHash = (await sha256Hex(canvasRaw)).slice(0, 16);
-      const webgl = getWebglInfo();
-      const audioRaw = await getAudioFingerprint();
-      const audioHash = (await sha256Hex(audioRaw)).slice(0, 16);
-      const persistenceToken = await getPersistenceToken();
-      const navWithMem = navigator as Navigator & { deviceMemory?: number };
-      const deviceMemory = Number(navWithMem.deviceMemory || 0);
-
-      const collected: DeviceSignals = {
-        userAgent: navigator.userAgent || '',
-        platform: navigator.platform || 'unknown',
-        vendor: navigator.vendor || 'unknown',
-        screen: {
-          width: window.screen?.width || 0,
-          height: window.screen?.height || 0,
-          colorDepth: window.screen?.colorDepth || 0,
-          pixelRatio: window.devicePixelRatio || 1,
-        },
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-        language: navigator.language || 'en',
-        hardwareConcurrency: navigator.hardwareConcurrency || 0,
-        deviceMemory,
-        maxTouchPoints: navigator.maxTouchPoints || 0,
-        webdriver: Boolean(navigator.webdriver),
-        canvasFingerprint: canvasHash,
-        webglVendor: webgl.vendor,
-        webglRenderer: webgl.renderer,
-        audioFingerprint: audioHash,
-        persistenceToken,
-      };
-
-      const canonical = JSON.stringify({
-        p: collected.platform,
-        v: collected.vendor,
-        s: collected.screen,
-        tz: collected.timezone,
-        l: collected.language,
-        hc: collected.hardwareConcurrency,
-        dm: collected.deviceMemory,
-        tp: collected.maxTouchPoints,
-        cf: collected.canvasFingerprint,
-        wv: collected.webglVendor,
-        wr: collected.webglRenderer,
-        af: collected.audioFingerprint,
-      });
-
-      const hash = await sha256Hex(canonical);
-      if (!cancelled) {
-        setSignals(collected);
-        setDeviceHash(hash);
-        setScanning(false);
-        if (!resolvedUid) {
-          setDeviceStepState('err');
-          setDeviceStepLabel('UID missing');
-          setResult({
-            kind: 'err',
-            status: 'invalid_init_data',
-            title: 'Session Incomplete',
-            message: 'Telegram User ID was not found inside WebApp context.',
-          });
-        } else {
-          setDeviceStepLabel('Ready to verify');
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const handleCopyHash = () => {
-    if (!deviceHash || !navigator.clipboard) return;
-    navigator.clipboard.writeText(deviceHash).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+  const handleOpenExternalChannel = (url: string) => {
+    const tg = window.Telegram?.WebApp;
+    if (tg?.openTelegramLink && url.startsWith('https://t.me')) {
+      tg.openTelegramLink(url);
+      return;
+    }
+    if (tg?.openLink) {
+      tg.openLink(url);
+      return;
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
   };
 
-  const handleVerify = async () => {
-    if (!initData || !deviceHash || !uid || !signals) return;
-    setSubmitting(true);
-    setScanning(true);
-    setResult(null);
-    setDeviceStepState('idle');
-    setDeviceStepLabel('Verifying...');
-
+  const handleClaimDaily = async () => {
+    if (!appState || !initData || dailyBusy || !appState.daily_ready) return;
+    setDailyBusy(true);
     try {
       const apiBase = resolveApiBase();
-      const numericUid = Math.trunc(Number(uid));
-      const res = await fetch(`${apiBase}/api/verify-device`, {
+      const res = await fetch(`${apiBase}/api/miniapp/claim-daily`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          uid: numericUid,
-          user_id: numericUid,
           initData,
-          device_hash: deviceHash,
-          signals,
+          uid: appState.user.user_id,
+          user_id: appState.user.user_id,
         }),
       });
-      const data = await res.json().catch(() => ({} as Record<string, unknown>));
-      const isVerifiedOk =
-        res.ok &&
-        Boolean(data.ok) &&
-        (data.verified === true || data.device_verified === true);
-      const statusCode: VerifyStatusCode =
-        (data.status as VerifyStatusCode | undefined) ||
-        (isVerifiedOk ? 'verified' : 'invalid_init_data');
-
-      if (typeof data.channel_verified === 'boolean') {
-        setChannelVerified(data.channel_verified);
-        setChannelLabel(
-          data.channel_verified ? 'Joined & synced' : 'Pending in bot'
-        );
-      }
-
-      if (!res.ok || !data.ok || !isVerifiedOk) {
-        const isWarn = statusCode === 'flagged_clone';
-        setDeviceStepState(isWarn ? 'warn' : 'err');
-        setDeviceStepLabel(
-          statusCode === 'banned_device'
-            ? 'Blocked'
-            : isWarn
-              ? 'Flagged clone'
-              : `HTTP ${res.status}`
-        );
-        const errText = String(data.error || `Request failed (HTTP ${res.status}).`);
-        const reasonSuffix =
-          data.reason && typeof data.reason === 'string' && !errText.includes(data.reason)
-            ? ` (${data.reason})`
-            : '';
-        setResult({
-          kind: isWarn ? 'warn' : 'err',
-          status: statusCode,
-          title:
-            statusCode === 'banned_device'
-              ? 'Device Blocked'
-              : statusCode === 'flagged_clone'
-                ? 'Duplicate Device Flagged'
-                : `Verification Failed (HTTP ${res.status})`,
-          message: `HTTP ${res.status}: ${errText}${reasonSuffix}`,
-          accountCount: typeof data.accountCount === 'number' ? data.accountCount : undefined,
-        });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        added_shakes?: number;
+        shakes_balance?: number;
+        daily_cooldown_seconds?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        showToast('err', data.error || 'Could not claim daily bonus shakes.');
         return;
       }
-
-      const isCluster = Boolean(
-        !data.ownerExempt && (data.isCluster || statusCode === 'flagged_clone')
+      setAppState((prev) =>
+        prev
+          ? {
+              ...prev,
+              daily_ready: false,
+              daily_cooldown_seconds: data.daily_cooldown_seconds ?? 86400,
+              user: {
+                ...prev.user,
+                shakes_balance: data.shakes_balance ?? prev.user.shakes_balance + (data.added_shakes ?? 1),
+              },
+            }
+          : prev
       );
-      setDeviceStepState(isCluster ? 'warn' : 'ok');
-      setDeviceStepLabel(isCluster ? 'Cluster noted' : 'Verified');
-      setResult({
-        kind: isCluster ? 'warn' : 'ok',
-        status: 'verified',
-        title: isCluster ? 'Verified with Warning' : 'Device Shield Verified',
-        accountCount: typeof data.accountCount === 'number' ? data.accountCount : undefined,
-        message:
-          String(
-            data.message ||
-              (isCluster
-                ? `Device linked with cluster warning (${data.accountCount} accounts).`
-                : 'Device verified successfully! Return to the bot to claim your reward.')
-          ),
-      });
+      window.Telegram?.WebApp?.HapticFeedback?.notificationOccurred('success');
+      showToast('ok', `Added +${data.added_shakes ?? 1} free daily shake!`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Network error';
-      setDeviceStepState('err');
-      setDeviceStepLabel('Network error');
-      setResult({
-        kind: 'err',
-        status: 'invalid_init_data',
-        title: 'Connection Error',
-        message: `Could not reach verification API: ${msg}`,
-      });
+      showToast('err', err instanceof Error ? err.message : 'Network error.');
     } finally {
-      setSubmitting(false);
-      setScanning(false);
+      setDailyBusy(false);
     }
   };
 
-  const isInsideTelegram = initData.length > 0;
-  const isBlocked = result?.status === 'banned_device';
-  const isDone = result?.kind === 'ok' || result?.kind === 'warn';
-  const showReturnBtn = Boolean(result);
+  const handleShakeTree = async () => {
+    if (!appState || !initData || shakeBusy || appState.user.shakes_balance <= 0) return;
+    setShakeBusy(true);
+    setTreeStage('shaking');
+    setDroppedReward(null);
+    window.Telegram?.WebApp?.HapticFeedback?.impactOccurred('heavy');
 
-  const radarBorderClass =
-    result?.kind === 'ok'
-      ? 'border-emerald-400/60 bg-emerald-500/15 shadow-[0_0_28px_rgba(16,185,129,0.24)]'
-      : result?.kind === 'warn'
-        ? 'border-amber-400/60 bg-amber-500/15 shadow-[0_0_28px_rgba(245,158,11,0.2)]'
-        : result?.kind === 'err'
-          ? 'border-rose-400/60 bg-rose-500/15 shadow-[0_0_28px_rgba(239,68,68,0.2)]'
-          : 'border-slate-700/80 bg-[#0A1220]/90';
+    try {
+      const apiBase = resolveApiBase();
+      const shakeCall = fetch(`${apiBase}/api/shake-tree`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          initData,
+          uid: appState.user.user_id,
+          user_id: appState.user.user_id,
+        }),
+      });
+      // Let the vigorous tree shake play visibly for at least ~900ms
+      const [res] = await Promise.all([
+        shakeCall,
+        new Promise((resolve) => window.setTimeout(resolve, 920)),
+      ]);
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        reward_amount?: number;
+        shakes_balance?: number;
+        total_shakes_used?: number;
+        balance?: number;
+        total_earned?: number;
+        recent_shakes?: MiniAppState['recent_shakes'];
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setTreeStage('idle');
+        showToast('err', data.error || 'Could not shake the tree.');
+        return;
+      }
 
-  const heroTitle = result
-    ? result.title
-    : submitting
-      ? 'Verifying Integrity'
-      : scanning
-        ? 'Scanning Device Shield'
-        : 'Shield Signature Ready';
+      setDroppedReward(Number(data.reward_amount ?? appState.settings.min_shake_reward));
+      setPendingBalance(Number(data.balance ?? appState.user.balance));
+      setAppState((prev) =>
+        prev
+          ? {
+              ...prev,
+              user: {
+                ...prev.user,
+                shakes_balance: Number(data.shakes_balance ?? Math.max(0, prev.user.shakes_balance - 1)),
+                total_shakes_used: Number(data.total_shakes_used ?? prev.user.total_shakes_used + 1),
+                total_earned: Number(data.total_earned ?? prev.user.total_earned),
+              },
+              recent_shakes: data.recent_shakes ?? prev.recent_shakes,
+            }
+          : prev
+      );
+      setTreeStage('dropped');
+    } catch (err) {
+      setTreeStage('idle');
+      showToast('err', err instanceof Error ? err.message : 'Network error.');
+    } finally {
+      setShakeBusy(false);
+    }
+  };
 
-  const heroSubtitle = result
-    ? result.message
-    : submitting
-      ? 'Cross-checking initData HMAC-SHA256 & clone clusters.'
-      : scanning
-        ? 'Collecting cryptographic hardware, GPU, audio, and storage signals to lock payouts to one real device.'
-        : 'Tap below to bind this device securely and sync your bot status.';
+  const handleOpenDroppedGift = () => {
+    setTreeStage('opened');
+    window.Telegram?.WebApp?.HapticFeedback?.notificationOccurred('success');
+    if (pendingBalance !== null) {
+      setAppState((prev) =>
+        prev ? { ...prev, user: { ...prev.user, balance: pendingBalance } } : prev
+      );
+      setPendingBalance(null);
+    }
+  };
+
+  const handleResetTreeStage = () => {
+    setTreeStage('idle');
+    setDroppedReward(null);
+  };
+
+  const handleCopyInvite = () => {
+    if (!appState || !navigator.clipboard) return;
+    const link = `https://t.me/${appState.bot_username}?start=${appState.user.user_id}`;
+    navigator.clipboard.writeText(link).then(() => {
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 1800);
+      showToast('ok', 'Invite link copied!');
+    });
+  };
+
+  const handleShareInvite = () => {
+    if (!appState) return;
+    const link = `https://t.me/${appState.bot_username}?start=${appState.user.user_id}`;
+    const shareText = encodeURIComponent(
+      `🎄 Shake ${appState.brand_name} and unwrap ₹${appState.settings.min_shake_reward}–₹${appState.settings.max_shake_reward} per gift! Join with my link:`
+    );
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${shareText}`;
+    handleOpenExternalChannel(shareUrl);
+  };
+
+  const handleSubmitWithdrawal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appState || !initData || withdrawBusy) return;
+    setWithdrawNotice(null);
+
+    const upi = upiInput.trim();
+    const amount = Number(amountInput);
+    if (!/^[a-zA-Z0-9.\-_]{2,}@[a-zA-Z]{2,}$/.test(upi)) {
+      setWithdrawNotice({ kind: 'err', text: 'Enter a valid UPI ID (e.g. name@okaxis).' });
+      return;
+    }
+    if (!Number.isFinite(amount) || amount < appState.settings.min_withdraw) {
+      setWithdrawNotice({
+        kind: 'err',
+        text: `Minimum withdrawal is ₹${appState.settings.min_withdraw}.`,
+      });
+      return;
+    }
+    if (amount > appState.user.balance) {
+      setWithdrawNotice({ kind: 'err', text: 'Amount exceeds your available balance.' });
+      return;
+    }
+
+    setWithdrawBusy(true);
+    try {
+      const apiBase = resolveApiBase();
+      const res = await fetch(`${apiBase}/api/miniapp/withdraw`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          initData,
+          uid: appState.user.user_id,
+          user_id: appState.user.user_id,
+          upi_id: upi,
+          amount,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        balance?: number;
+        upi_id?: string;
+        recent_withdrawals?: MiniAppState['recent_withdrawals'];
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setWithdrawNotice({ kind: 'err', text: data.error || 'Withdrawal failed.' });
+        return;
+      }
+
+      setAppState((prev) =>
+        prev
+          ? {
+              ...prev,
+              user: {
+                ...prev.user,
+                balance: Number(data.balance ?? Math.max(0, prev.user.balance - amount)),
+                upi_id: data.upi_id ?? upi,
+              },
+              recent_withdrawals: data.recent_withdrawals ?? prev.recent_withdrawals,
+            }
+          : prev
+      );
+      setAmountInput('');
+      setWithdrawNotice({ kind: 'ok', text: data.message || 'Withdrawal submitted!' });
+      window.Telegram?.WebApp?.HapticFeedback?.notificationOccurred('success');
+    } catch (err) {
+      setWithdrawNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Network error.',
+      });
+    } finally {
+      setWithdrawBusy(false);
+    }
+  };
+
+  // 1. Outside Telegram Locked Gate
+  if (bootChecked && !initData) {
+    return (
+      <div className="min-h-screen xmas-bg flex items-center justify-center px-4 py-8 relative overflow-hidden">
+        <Snowfall />
+        <main className="w-full max-w-[440px] xmas-glass border border-amber-200/15 rounded-3xl p-6 text-center relative z-10">
+          <div className="w-14 h-14 mx-auto mb-4 rounded-2xl bg-red-600/20 border border-red-400/35 flex items-center justify-center text-amber-300">
+            <Lock className="w-6 h-6" />
+          </div>
+          <h1 className="font-display text-2xl font-bold text-[#FAF7F2] mb-2 text-balance">
+            Open Inside Santa&apos;s Gift Tree
+          </h1>
+          <p className="text-sm text-emerald-100/75 leading-relaxed mb-5">
+            Direct browser access is locked. Launch this Mini App from the official Telegram bot to verify your device and shake gifts safely.
+          </p>
+          <div className="text-left text-xs text-emerald-100/85 bg-[#04100d]/70 border border-emerald-200/12 rounded-2xl p-4 space-y-2 leading-relaxed">
+            <div>1. Open the Telegram bot and send <code className="text-amber-300">/start</code>.</div>
+            <div>2. Join all required holiday channels.</div>
+            <div>3. Tap <strong className="text-[#FAF7F2]">Bonus / Shake Tree</strong> to open inside Telegram.</div>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  // 2. Loading Bootstrap State
+  if (!bootChecked || (loadingState && !appState)) {
+    return (
+      <div className="min-h-screen xmas-bg flex items-center justify-center px-4 relative overflow-hidden">
+        <Snowfall />
+        <div className="text-center relative z-10">
+          <div className="w-12 h-12 mx-auto mb-3 rounded-2xl bg-emerald-900/60 border border-amber-300/30 flex items-center justify-center text-amber-300">
+            <Snowflake className="w-6 h-6 animate-spin" />
+          </div>
+          <p className="font-display text-lg text-[#FAF7F2]">Warming up the fireplace...</p>
+          <p className="text-xs text-emerald-200/65 mt-1">Syncing your holiday tree &amp; wallet</p>
+        </div>
+      </div>
+    );
+  }
+
+  // 3. Fatal Auth / Network Load Error
+  if (loadError && !appState) {
+    return (
+      <div className="min-h-screen xmas-bg flex items-center justify-center px-4 py-8 relative overflow-hidden">
+        <Snowfall />
+        <main className="w-full max-w-[440px] xmas-glass border border-rose-400/25 rounded-3xl p-6 text-center relative z-10">
+          <div className="w-12 h-12 mx-auto mb-3 rounded-2xl bg-rose-500/15 border border-rose-400/30 flex items-center justify-center text-rose-300">
+            <Lock className="w-5 h-5" />
+          </div>
+          <h1 className="font-display text-xl font-bold text-[#FAF7F2] mb-2">
+            Session Verification Required
+          </h1>
+          <p className="text-xs text-rose-200 leading-relaxed mb-5 break-words">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void fetchMiniAppState(initData)}
+            className="w-full min-h-[48px] rounded-2xl bg-amber-400 text-[#1d1202] font-semibold text-sm hover:bg-amber-300 transition-colors cursor-pointer"
+          >
+            Try Again
+          </button>
+        </main>
+      </div>
+    );
+  }
+
+  if (!appState) return null;
+
+  // 4. Season Paused / Maintenance Gate (Owner exempt)
+  if (!appState.owner_exempt && (!appState.season_active || appState.maintenance)) {
+    return (
+      <div className="min-h-screen xmas-bg flex items-center justify-center px-4 py-8 relative overflow-hidden">
+        <Snowfall />
+        <main className="w-full max-w-[440px] xmas-glass border border-amber-200/15 rounded-3xl p-6 text-center relative z-10">
+          <Snowflake className="w-10 h-10 mx-auto mb-3 text-amber-300" />
+          <h1 className="font-display text-2xl font-bold text-[#FAF7F2] mb-2">
+            Santa Is Restocking Gifts
+          </h1>
+          <p className="text-sm text-emerald-100/75 leading-relaxed mb-5">
+            {appState.brand_name} is taking a short break to refill the gift boxes. Please check back in a little while.
+          </p>
+          <button
+            type="button"
+            onClick={() => void fetchMiniAppState(initData, appState.user.user_id)}
+            className="w-full min-h-[46px] rounded-2xl bg-emerald-900/70 border border-emerald-300/25 text-[#FAF7F2] text-sm font-medium hover:bg-emerald-800 cursor-pointer"
+          >
+            Check Again
+          </button>
+        </main>
+      </div>
+    );
+  }
+
+  // 5. Force Channel Gate (Must join all channels first)
+  if (!appState.owner_exempt && !appState.user.channel_verified && appState.force_channels.length > 0) {
+    return (
+      <div className="min-h-screen xmas-bg flex items-center justify-center px-4 py-8 relative overflow-hidden">
+        <Snowfall />
+        <main className="w-full max-w-[440px] xmas-glass border border-amber-200/15 rounded-3xl p-6 relative z-10">
+          <div className="text-center mb-5">
+            <div className="w-12 h-12 mx-auto mb-3 rounded-2xl bg-amber-500/15 border border-amber-400/35 flex items-center justify-center text-amber-300">
+              <Trees className="w-6 h-6" />
+            </div>
+            <h1 className="font-display text-2xl font-bold text-[#FAF7F2] mb-1.5 text-balance">
+              Join Channels to Unlock the Tree
+            </h1>
+            <p className="text-xs text-emerald-100/75 leading-relaxed">
+              Join all required channels below to unlock {appState.brand_name} and unwrap ₹{appState.settings.min_shake_reward}+ per shake.
+            </p>
+          </div>
+
+          <div className="space-y-2.5 mb-5">
+            {appState.force_channels.map((ch) => (
+              <div
+                key={ch.channel_id}
+                className="flex items-center justify-between gap-3 bg-[#04100d]/70 border border-emerald-200/12 rounded-2xl px-4 py-3"
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-[#FAF7F2] truncate">{ch.title}</div>
+                  <div className={`text-[11.5px] ${ch.joined ? 'text-emerald-300' : 'text-amber-300'}`}>
+                    {ch.joined ? 'Joined' : 'Required'}
+                  </div>
+                </div>
+                {!ch.joined ? (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenExternalChannel(ch.invite_link)}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-xl bg-red-600 hover:bg-red-500 text-xs font-semibold text-[#FAF7F2] whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <span>Join</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </button>
+                ) : (
+                  <Check className="w-5 h-5 text-emerald-400 shrink-0" />
+                )}
+              </div>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void fetchMiniAppState(initData, appState.user.user_id)}
+            disabled={loadingState}
+            className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-b from-amber-400 to-amber-500 text-[#1d1202] font-semibold text-sm hover:from-amber-300 hover:to-amber-400 cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-4 h-4 ${loadingState ? 'animate-spin' : ''}`} />
+            <span>{loadingState ? 'Checking Membership...' : 'Re-check Membership'}</span>
+          </button>
+        </main>
+      </div>
+    );
+  }
+
+  // 6. Device Shield Gate (Preserves exact existing scanner + /api/verify-device logic)
+  if (!appState.owner_exempt && (!appState.user.device_verified || appState.user.reverify_required)) {
+    return (
+      <div className="min-h-screen xmas-bg flex items-center justify-center px-4 py-6 relative overflow-hidden">
+        <Snowfall />
+        <DeviceShieldGate
+          brandName={appState.brand_name}
+          initData={initData}
+          userId={appState.user.user_id}
+          channelVerified={appState.user.channel_verified}
+          reverifyRequired={appState.user.reverify_required}
+          onVerified={(hash) => {
+            setAppState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    user: {
+                      ...prev.user,
+                      device_verified: true,
+                      reverify_required: false,
+                      device_hash: hash,
+                    },
+                  }
+                : prev
+            );
+            void fetchMiniAppState(initData, appState.user.user_id);
+          }}
+        />
+      </div>
+    );
+  }
+
+  const inviteLink = `https://t.me/${appState.bot_username}?start=${appState.user.user_id}`;
+  const referShakesWord = appState.settings.refer_shakes === 1 ? 'Shake' : 'Shakes';
+  const dailyShakesWord = appState.settings.daily_bonus_shakes === 1 ? 'Shake' : 'Shakes';
+  const shakesEarnedFromRefers = appState.user.referral_count * appState.settings.refer_shakes;
 
   return (
-    <div className="min-h-screen lf-bg-mesh text-slate-100 flex items-center justify-center px-4 py-6">
-      <main className="w-full max-w-[440px] lf-glass-card border border-slate-700/40 rounded-[20px] p-5 sm:p-6">
-        <div className="flex items-center justify-between pb-3.5 mb-4 border-b border-slate-700/40">
-          <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center text-emerald-300">
-              <ShieldCheck className="w-4 h-4" />
-            </div>
-            <span className="font-display text-base font-bold tracking-tight text-slate-50">
-              Loot Factory
-            </span>
-          </div>
-          <span className="font-mono text-[11.5px] text-slate-400 tabular-nums">
-            {isInsideTelegram
-              ? uid
-                ? `UID ${uid}`
-                : 'UID Missing'
-              : 'Access Locked'}
-          </span>
+    <div className="min-h-screen xmas-bg text-[#FAF7F2] relative overflow-x-hidden pb-24">
+      <Snowfall />
+
+      {/* Compact Sticky Top Header (<= 56px) */}
+      <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 xmas-nav-bar border-b border-amber-200/12 flex items-center justify-between gap-4">
+        <span className="font-display text-lg font-bold tracking-tight text-[#FAF7F2] whitespace-nowrap truncate">
+          {appState.brand_name}
+        </span>
+        <button
+          type="button"
+          onClick={() => void fetchMiniAppState(initData, appState.user.user_id)}
+          disabled={loadingState}
+          className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl text-xs font-mono text-amber-200 hover:bg-emerald-900/50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          aria-label="Refresh balance and tree state"
+        >
+          <span>₹{appState.user.balance.toFixed(2)}</span>
+          <RefreshCw className={`w-3.5 h-3.5 opacity-80 ${loadingState ? 'animate-spin' : ''}`} />
+        </button>
+      </header>
+
+      {/* Inline Toast Feedback */}
+      {actionToast && (
+        <div
+          className={`fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl text-xs font-semibold shadow-xl border ${
+            actionToast.kind === 'ok'
+              ? 'bg-emerald-900/95 border-emerald-400/40 text-emerald-100'
+              : 'bg-rose-950/95 border-rose-400/40 text-rose-100'
+          }`}
+          role="status"
+        >
+          {actionToast.text}
         </div>
+      )}
 
-        {!isInsideTelegram ? (
-          <section className="bg-[#080D16]/75 border border-slate-700/40 rounded-2xl p-6 text-center">
-            <div className="w-12 h-12 mx-auto mb-4 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-300">
-              <Lock className="w-5 h-5" />
-            </div>
-            <h1 className="font-display text-[17px] font-bold text-slate-50 mb-2">
-              Open inside Loot Factory Telegram Mini App
-            </h1>
-            <p className="text-[13px] text-slate-400 leading-relaxed mb-4">
-              Direct browser access is blocked. Device verification requires a
-              cryptographically signed Telegram WebApp session.
-            </p>
-            <div className="text-left text-xs text-slate-300 bg-slate-900/70 border border-slate-700/40 rounded-xl p-3.5 space-y-1.5 leading-relaxed">
-              <div>
-                1. Open the <strong className="text-slate-100">Loot Factory</strong> bot inside Telegram.
+      {/* Main Content Container (mobile-first, expands cleanly on desktop) */}
+      <main className="relative z-10 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-4">
+        {activeTab === 'home' && (
+          <div className="grid grid-cols-1 lg:grid-cols-[1.15fr_0.85fr] gap-6 items-start">
+            {/* Left / Centerpiece: Animated Christmas Tree */}
+            <section className="xmas-glass border border-amber-200/15 rounded-3xl p-5 flex flex-col items-center">
+              <div className="text-center mb-2">
+                <p className="text-xs font-medium text-amber-200/95 tracking-wide">
+                  ₹{appState.settings.min_shake_reward}+ Guaranteed Per Shake
+                  <span aria-hidden="true"> · </span>
+                  Daily Bonus: {appState.settings.daily_bonus_shakes} {dailyShakesWord}
+                </p>
               </div>
-              <div>2. Join all required Force-Join channels.</div>
-              <div>
-                3. Tap <strong className="text-slate-100">Open Device Shield</strong> from the bot to launch securely.
-              </div>
-            </div>
-          </section>
-        ) : (
-          <section>
-            {/* Radar Scanner Hero */}
-            <div className="flex flex-col items-center text-center pt-1 pb-4">
-              <div className="relative w-[88px] h-[88px] flex items-center justify-center mb-3.5">
-                {scanning && (
-                  <div className="lf-radar-ring absolute inset-0 rounded-full border border-emerald-400/45" />
-                )}
-                <div
-                  className={`relative w-[72px] h-[72px] rounded-full overflow-hidden border flex items-center justify-center transition-colors duration-300 ${radarBorderClass}`}
-                >
-                  {scanning && (
-                    <div className="lf-radar-sweep absolute inset-0 rounded-full" />
-                  )}
-                  <div className="relative z-10">
-                    {result?.kind === 'err' ? (
-                      <ShieldX className="w-7 h-7 text-rose-300" />
-                    ) : result?.kind === 'warn' ? (
-                      <ShieldAlert className="w-7 h-7 text-amber-300" />
-                    ) : (
-                      <ShieldCheck className="w-7 h-7 text-emerald-300" />
-                    )}
-                  </div>
-                </div>
-              </div>
-              <h1 className="font-display text-xl font-bold tracking-tight text-slate-50 mb-1">
-                {heroTitle}
-              </h1>
-              <p className="text-[13px] text-slate-400 leading-relaxed max-w-[340px]">
-                {heroSubtitle}
+
+              <ChristmasTreeScene
+                stage={treeStage}
+                droppedReward={droppedReward}
+                minReward={appState.settings.min_shake_reward}
+                maxReward={appState.settings.max_shake_reward}
+                shakesAvailable={appState.user.shakes_balance}
+                isBusy={shakeBusy}
+                onShake={handleShakeTree}
+                onOpenGift={handleOpenDroppedGift}
+                onResetStage={handleResetTreeStage}
+              />
+
+              <p className="text-[12px] text-emerald-100/65 text-center mt-3 max-w-[300px] leading-relaxed">
+                Tap Shake Tree to drop a wrapped box, then tap the gift to reveal ₹{appState.settings.min_shake_reward}–₹{appState.settings.max_shake_reward} live.
               </p>
-            </div>
+            </section>
 
-            {/* 2-Step Progress Tracker */}
-            <div
-              className="bg-[#080D16]/75 border border-slate-700/40 rounded-2xl px-3.5 py-3 mb-3.5 grid grid-cols-[1fr_24px_1fr] items-center gap-1.5"
-              aria-label="Verification Progress"
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <div
-                  className={`w-[26px] h-[26px] rounded-full shrink-0 border flex items-center justify-center font-mono text-[11px] font-semibold ${
-                    channelVerified
-                      ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-300'
-                      : 'bg-slate-900/90 border-slate-600/50 text-slate-400'
-                  }`}
-                >
-                  {channelVerified ? '✓' : '1'}
-                </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-100 truncate">
-                    Channel Gate
+            {/* Right / Below-Tree Stats & Daily Bonus */}
+            <aside className="space-y-4">
+              <section className="xmas-glass-warm border border-amber-300/20 rounded-3xl p-5">
+                <div className="flex items-end justify-between gap-4 pb-4 mb-4 border-b border-amber-200/12">
+                  <div>
+                    <div className="text-xs text-amber-100/70 mb-0.5">Shakes Available</div>
+                    <div className="font-mono text-3xl font-semibold text-amber-200 tabular-nums">
+                      {appState.user.shakes_balance}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-400 truncate">
-                    {channelLabel}
+                  <div className="text-right">
+                    <div className="text-xs text-amber-100/70 mb-0.5">Wallet Balance</div>
+                    <div className="font-mono text-2xl font-semibold text-[#FAF7F2] tabular-nums">
+                      ₹{appState.user.balance.toFixed(2)}
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              <div className="h-0.5 rounded bg-slate-700/50 overflow-hidden">
-                <div
-                  className="h-full bg-gradient-to-r from-emerald-400 to-sky-400 transition-all duration-300"
-                  style={{ width: channelVerified ? '100%' : '22%' }}
-                />
-              </div>
-
-              <div className="flex items-center gap-2 min-w-0">
-                <div
-                  className={`w-[26px] h-[26px] rounded-full shrink-0 border flex items-center justify-center font-mono text-[11px] font-semibold ${
-                    deviceStepState === 'ok'
-                      ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-300'
-                      : deviceStepState === 'warn'
-                        ? 'bg-amber-500/15 border-amber-400/60 text-amber-300'
-                        : deviceStepState === 'err'
-                          ? 'bg-rose-500/15 border-rose-400/60 text-rose-300'
-                          : 'bg-slate-900/90 border-slate-600/50 text-slate-400'
-                  }`}
-                >
-                  {deviceStepState === 'ok'
-                    ? '✓'
-                    : deviceStepState === 'warn'
-                      ? '!'
-                      : deviceStepState === 'err'
-                        ? '✕'
-                        : '2'}
-                </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-100 truncate">
-                    Device Shield
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-[#FAF7F2]">
+                      Daily Bonus Shake
+                    </div>
+                    <div className="text-xs text-amber-100/70">
+                      {appState.daily_ready
+                        ? `Claim +${appState.settings.daily_bonus_shakes} free ${dailyShakesWord.toLowerCase()} now`
+                        : `Next claim in ${formatCountdown(appState.daily_cooldown_seconds)}`}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-400 truncate">
-                    {deviceStepLabel}
+                  <button
+                    type="button"
+                    onClick={handleClaimDaily}
+                    disabled={!appState.daily_ready || dailyBusy}
+                    className="min-h-[44px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#1d1202] text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    {dailyBusy
+                      ? 'Claiming...'
+                      : appState.daily_ready
+                        ? `Claim +${appState.settings.daily_bonus_shakes}`
+                        : 'Claimed'}
+                  </button>
+                </div>
+              </section>
+
+              <section className="xmas-glass border border-emerald-200/12 rounded-3xl p-5 space-y-3">
+                <h2 className="font-display text-lg font-semibold text-[#FAF7F2]">
+                  Want More Shakes?
+                </h2>
+                <p className="text-xs text-emerald-100/75 leading-relaxed">
+                  Every friend who joins via your invite link and passes Device Shield awards you <strong className="text-amber-200">+{appState.settings.refer_shakes} {referShakesWord}</strong> right here on the tree (not direct cash in chat).
+                </p>
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('refer')}
+                    className="min-h-[44px] rounded-xl bg-emerald-800/70 border border-emerald-300/25 text-xs font-semibold text-[#FAF7F2] hover:bg-emerald-700/80 transition-colors cursor-pointer"
+                  >
+                    Invite Friends
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('wallet')}
+                    className="min-h-[44px] rounded-xl bg-[#04100d]/70 border border-emerald-200/15 text-xs font-semibold text-amber-200 hover:bg-emerald-950 transition-colors cursor-pointer"
+                  >
+                    Open Wallet
+                  </button>
+                </div>
+              </section>
+            </aside>
+          </div>
+        )}
+
+        {activeTab === 'refer' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            <section className="xmas-glass-warm border border-amber-300/20 rounded-3xl p-5 sm:p-6">
+              <div className="flex items-center gap-3 mb-3">
+                <div className="w-10 h-10 rounded-2xl bg-amber-400/20 border border-amber-300/35 flex items-center justify-center text-amber-300 shrink-0">
+                  <Gift className="w-5 h-5" />
+                </div>
+                <div>
+                  <h1 className="font-display text-xl font-bold text-[#FAF7F2]">
+                    +{appState.settings.refer_shakes} {referShakesWord} per valid friend!
+                  </h1>
+                  <p className="text-xs text-amber-100/75">
+                    Friend must join channels &amp; pass Device Shield
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4 py-4 my-4 border-y border-amber-200/12">
+                <div>
+                  <div className="text-xs text-amber-100/65 mb-0.5">Verified Friends</div>
+                  <div className="font-mono text-2xl font-semibold text-[#FAF7F2] tabular-nums">
+                    {appState.user.referral_count}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-amber-100/65 mb-0.5">Shakes Earned</div>
+                  <div className="font-mono text-2xl font-semibold text-amber-300 tabular-nums">
+                    {shakesEarnedFromRefers}
                   </div>
                 </div>
               </div>
-            </div>
 
-            {/* Compact Signal Summary (No Raw JSON Dumps) */}
-            <div className="bg-[#080D16]/75 border border-slate-700/40 rounded-2xl overflow-hidden mb-3.5 text-xs">
-              <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-700/30">
-                <span className="text-slate-400">Platform</span>
-                <span className="font-mono text-slate-200 truncate max-w-[220px]">
-                  {signals?.platform || 'Scanning...'}
-                </span>
+              <div className="bg-[#04100d]/75 border border-amber-200/15 rounded-2xl p-3.5 mb-4">
+                <div className="text-[11.5px] text-emerald-200/65 mb-1">Your Invite Link</div>
+                <div className="font-mono text-xs text-amber-100 break-all select-all">
+                  {inviteLink}
+                </div>
               </div>
-              <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-700/30">
-                <span className="text-slate-400">Display</span>
-                <span className="font-mono text-slate-200 tabular-nums">
-                  {signals
-                    ? `${signals.screen.width}×${signals.screen.height} @${signals.screen.pixelRatio}x`
-                    : 'Scanning...'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-700/30">
-                <span className="text-slate-400">GPU Renderer</span>
-                <span className="font-mono text-slate-200 truncate max-w-[220px]">
-                  {signals?.webglRenderer || 'Scanning...'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-700/30">
-                <span className="text-slate-400">Cores / Memory</span>
-                <span className="font-mono text-slate-200 tabular-nums">
-                  {signals
-                    ? `${signals.hardwareConcurrency || 'N/A'} cores / ${signals.deviceMemory ? `${signals.deviceMemory}GB` : 'N/A'}`
-                    : 'Scanning...'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-700/30">
-                <span className="text-slate-400">Canvas Hash</span>
-                <span className="font-mono text-slate-200">
-                  {signals?.canvasFingerprint || 'Computing...'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between px-3.5 py-2.5">
-                <span className="text-slate-400">Audio Signature</span>
-                <span className="font-mono text-slate-200">
-                  {signals?.audioFingerprint || 'Sampling...'}
-                </span>
-              </div>
-            </div>
 
-            {/* Copyable SHA-256 Hash */}
-            <div className="bg-[#080D16]/75 border border-slate-700/40 rounded-2xl p-3.5 mb-3.5">
-              <div className="flex items-center justify-between mb-1.5">
-                <span className="text-[11.5px] text-slate-400">
-                  SHA-256 Device Hash
-                </span>
+              <div className="grid grid-cols-2 gap-3">
                 <button
                   type="button"
-                  onClick={handleCopyHash}
-                  disabled={!deviceHash}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800/70 border border-slate-700/60 text-[11.5px] font-medium text-slate-200 hover:bg-slate-700/70 cursor-pointer disabled:opacity-45"
+                  onClick={handleCopyInvite}
+                  className="min-h-[48px] inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-900/80 border border-emerald-300/25 text-xs font-semibold text-[#FAF7F2] hover:bg-emerald-800 transition-colors cursor-pointer"
                 >
-                  {copied ? (
-                    <>
-                      <Check className="w-3 h-3 text-emerald-400" />
-                      <span>Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3" />
-                      <span>Copy Hash</span>
-                    </>
-                  )}
+                  {copiedLink ? <Check className="w-4 h-4 text-emerald-300" /> : <Copy className="w-4 h-4" />}
+                  <span>{copiedLink ? 'Copied!' : 'Copy Link'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleShareInvite}
+                  className="min-h-[48px] inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-b from-amber-400 to-amber-500 text-[#1d1202] text-xs font-semibold hover:from-amber-300 hover:to-amber-400 transition-colors cursor-pointer"
+                >
+                  <Share2 className="w-4 h-4" />
+                  <span>Share in Telegram</span>
                 </button>
               </div>
-              <div className="font-mono text-[11.5px] text-slate-200 break-all leading-relaxed select-all">
-                {deviceHash || 'Generating hardware signature...'}
-              </div>
+            </section>
+
+            <section className="xmas-glass border border-emerald-200/12 rounded-3xl p-5 sm:p-6">
+              <h2 className="font-display text-lg font-semibold text-[#FAF7F2] mb-4">
+                How Holiday Invites Work
+              </h2>
+              <ol className="space-y-4 text-sm text-emerald-100/80 leading-relaxed">
+                <li className="flex gap-3">
+                  <span className="font-mono text-amber-300 font-semibold shrink-0">01.</span>
+                  <span>Share your personal Telegram link with real friends who love festive rewards.</span>
+                </li>
+                <li className="flex gap-3">
+                  <span className="font-mono text-amber-300 font-semibold shrink-0">02.</span>
+                  <span>They join the required channels and pass one-time Device Shield verification.</span>
+                </li>
+                <li className="flex gap-3">
+                  <span className="font-mono text-amber-300 font-semibold shrink-0">03.</span>
+                  <span>You receive <strong className="text-amber-200">+{appState.settings.refer_shakes} {referShakesWord}</strong> automatically. Come back here to shake the tree and unwrap ₹{appState.settings.min_shake_reward}–₹{appState.settings.max_shake_reward}!</span>
+                </li>
+              </ol>
+            </section>
+          </div>
+        )}
+
+        {activeTab === 'wallet' && (
+          <div className="grid grid-cols-1 lg:grid-cols-[0.95fr_1.05fr] gap-6 items-start">
+            <div className="space-y-4">
+              {/* Balance Summary */}
+              <section className="xmas-glass-warm border border-amber-300/20 rounded-3xl p-5">
+                <div className="text-xs text-amber-100/70 mb-1">Available Balance</div>
+                <div className="font-mono text-3xl font-semibold text-[#FAF7F2] tabular-nums mb-4">
+                  ₹{appState.user.balance.toFixed(2)}
+                </div>
+                <div className="grid grid-cols-2 gap-4 pt-3.5 border-t border-amber-200/12 text-xs">
+                  <div>
+                    <div className="text-amber-100/65">Gifts Opened</div>
+                    <div className="font-mono text-base font-semibold text-amber-200 tabular-nums mt-0.5">
+                      {appState.user.total_shakes_used}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-amber-100/65">Total Withdrawn</div>
+                    <div className="font-mono text-base font-semibold text-emerald-300 tabular-nums mt-0.5">
+                      ₹{appState.user.total_withdrawn.toFixed(2)}
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {/* Withdrawal Request Form (synced directly with bot D1 table) */}
+              <section className="xmas-glass border border-emerald-200/12 rounded-3xl p-5">
+                <h2 className="font-display text-lg font-semibold text-[#FAF7F2] mb-1">
+                  Request UPI Withdrawal
+                </h2>
+                <p className="text-xs text-emerald-200/65 mb-4">
+                  Minimum ₹{appState.settings.min_withdraw} · Synced live with the Telegram bot
+                </p>
+
+                <form onSubmit={handleSubmitWithdrawal} className="space-y-3.5">
+                  <div>
+                    <label htmlFor="upi-input" className="block text-xs text-emerald-100/80 mb-1">
+                      UPI ID
+                    </label>
+                    <input
+                      id="upi-input"
+                      type="text"
+                      value={upiInput}
+                      onChange={(e) => setUpiInput(e.target.value)}
+                      placeholder="yourname@okaxis"
+                      autoComplete="off"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#04100d]/80 border border-emerald-200/20 text-sm text-[#FAF7F2] placeholder:text-emerald-200/35 focus:outline-none focus:border-amber-300"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="amt-input" className="block text-xs text-emerald-100/80 mb-1">
+                      Amount (₹)
+                    </label>
+                    <input
+                      id="amt-input"
+                      type="number"
+                      step="0.01"
+                      min={appState.settings.min_withdraw}
+                      value={amountInput}
+                      onChange={(e) => setAmountInput(e.target.value)}
+                      placeholder={`Min ${appState.settings.min_withdraw}`}
+                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#04100d]/80 border border-emerald-200/20 text-sm font-mono text-[#FAF7F2] placeholder:text-emerald-200/35 focus:outline-none focus:border-amber-300"
+                    />
+                  </div>
+
+                  {withdrawNotice && (
+                    <div
+                      className={`text-xs rounded-xl p-3 border ${
+                        withdrawNotice.kind === 'ok'
+                          ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-100'
+                          : 'bg-rose-500/15 border-rose-400/30 text-rose-100'
+                      }`}
+                    >
+                      {withdrawNotice.text}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={withdrawBusy}
+                    className="w-full min-h-[48px] rounded-2xl bg-gradient-to-b from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-[#1d1202] font-semibold text-sm transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {withdrawBusy ? 'Submitting...' : 'Submit Withdrawal Request'}
+                  </button>
+                </form>
+              </section>
             </div>
 
-            {/* Status Banner */}
-            {result && (
-              <div
-                className={`rounded-xl p-3.5 mb-3.5 border text-xs leading-relaxed ${
-                  result.kind === 'ok'
-                    ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
-                    : result.kind === 'warn'
-                      ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
-                      : 'bg-rose-500/15 border-rose-400/35 text-rose-200'
-                }`}
-              >
-                <div>{result.message}</div>
-                <div className="font-mono text-[11px] opacity-80 mt-1">
-                  STATUS: {result.status}
-                </div>
-              </div>
-            )}
+            <div className="space-y-4">
+              {/* Recent Gift Drops */}
+              <section className="xmas-glass border border-emerald-200/12 rounded-3xl p-5">
+                <h2 className="font-display text-lg font-semibold text-[#FAF7F2] mb-3">
+                  Recent Gift Drops
+                </h2>
+                {appState.recent_shakes.length === 0 ? (
+                  <p className="text-xs text-emerald-200/60 py-4 text-center">
+                    No gifts unwrapped yet. Shake the Christmas tree on Home!
+                  </p>
+                ) : (
+                  <div className="divide-y divide-emerald-200/10">
+                    {appState.recent_shakes.map((item) => (
+                      <div key={item.id} className="flex items-center justify-between py-2.5 text-xs">
+                        <div>
+                          <div className="font-medium text-[#FAF7F2]">Gift Tree Shake</div>
+                          <div className="text-emerald-200/55">{formatDate(item.created_at)}</div>
+                        </div>
+                        <span className="font-mono font-semibold text-amber-300 tabular-nums">
+                          +₹{Number(item.reward_amount).toFixed(2)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
 
-            <button
-              type="button"
-              onClick={handleVerify}
-              disabled={submitting || scanning || !deviceHash || !uid || isDone || isBlocked}
-              className="w-full min-h-[48px] rounded-[13px] bg-gradient-to-br from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 text-[#032619] font-semibold text-sm shadow-[0_10px_26px_-10px_rgba(16,185,129,0.55)] transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {submitting
-                ? 'Verifying Signature...'
-                : scanning
-                  ? 'Preparing Shield...'
-                  : isBlocked
-                    ? 'Device Blocked'
-                    : isDone
-                      ? 'Device Verified'
-                      : result
-                        ? 'Retry Verification'
-                        : 'Verify This Device'}
-            </button>
-
-            {showReturnBtn && (
-              <button
-                type="button"
-                onClick={() => window.Telegram?.WebApp?.close()}
-                className="w-full min-h-[44px] mt-2.5 rounded-[13px] bg-slate-800/65 border border-slate-700/60 text-slate-100 font-medium text-sm hover:bg-slate-700/65 cursor-pointer"
-              >
-                Return to Loot Factory Bot
-              </button>
-            )}
-
-            <p className="mt-3.5 text-[11.5px] text-slate-400 text-center leading-relaxed">
-              Protected by Telegram initData HMAC-SHA256 &amp; multi-layer clone
-              detection.
-            </p>
-          </section>
+              {/* Recent Withdrawals */}
+              <section className="xmas-glass border border-emerald-200/12 rounded-3xl p-5">
+                <h2 className="font-display text-lg font-semibold text-[#FAF7F2] mb-3">
+                  Withdrawal History
+                </h2>
+                {appState.recent_withdrawals.length === 0 ? (
+                  <p className="text-xs text-emerald-200/60 py-4 text-center">
+                    No withdrawal requests yet.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-emerald-200/10">
+                    {appState.recent_withdrawals.map((wd) => (
+                      <div key={wd.id} className="flex items-center justify-between py-2.5 text-xs gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono text-[#FAF7F2] truncate">{wd.upi_id}</div>
+                          <div className="text-emerald-200/55">
+                            #{wd.id}
+                            <span aria-hidden="true"> · </span>
+                            {formatDate(wd.created_at)}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div className="font-mono font-semibold text-[#FAF7F2] tabular-nums">
+                            ₹{Number(wd.amount).toFixed(2)}
+                          </div>
+                          <div
+                            className={`text-[11px] font-medium capitalize ${
+                              wd.status === 'paid'
+                                ? 'text-emerald-300'
+                                : wd.status === 'rejected'
+                                  ? 'text-rose-300'
+                                  : 'text-amber-300'
+                            }`}
+                          >
+                            {wd.status}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+          </div>
         )}
       </main>
+
+      {/* Fixed Bottom Navigation — EXACTLY 3 Tabs */}
+      <nav
+        className="fixed bottom-0 left-0 right-0 z-40 xmas-nav-bar border-t border-amber-200/15 pb-safe"
+        aria-label="Primary Navigation"
+      >
+        <div className="max-w-lg mx-auto grid grid-cols-3 h-16">
+          {(
+            [
+              { key: 'home', label: 'Home', Icon: Trees },
+              { key: 'refer', label: 'Refer', Icon: Users },
+              { key: 'wallet', label: 'Wallet', Icon: Wallet },
+            ] as const
+          ).map(({ key, label, Icon }) => {
+            const active = activeTab === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setActiveTab(key)}
+                className={`min-h-[44px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                  active ? 'text-amber-300' : 'text-emerald-100/55 hover:text-emerald-100/85'
+                }`}
+              >
+                <Icon className="w-5 h-5" strokeWidth={active ? 2.4 : 1.8} />
+                <span className="text-[11px] font-medium leading-none">{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
     </div>
   );
 }
