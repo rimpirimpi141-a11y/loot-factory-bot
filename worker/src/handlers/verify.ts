@@ -417,7 +417,7 @@ export async function handlePostVerifyDevice(
         `<i>Open the Christmas Tree Mini App to claim daily shakes and invite friends for +${settings.refer_shakes} Shake each!</i>`;
     } else if (user && user.channel_verified !== 1) {
       botNotice +=
-        `📢 <i>One final step:</i> Join all required Force Channels and tap <b>🔄 Sync Verification Status</b> to unlock Santa's Gift Tree!`;
+        `📢 <i>One final step:</i> Join all required Force Channels and tap <b>🔄 Refresh Status</b> to unlock ${escapeHtml(settings.bot_brand_name)}!`;
     } else {
       botNotice += `✅ <i>Your sleigh pass is verified! Shake the Christmas Tree inside the Mini App to unwrap ₹${settings.min_shake_reward}–₹${settings.max_shake_reward} gifts.</i>`;
     }
@@ -443,7 +443,7 @@ export async function handlePostVerifyDevice(
           `🎁 <b>Reward:</b> <b>+${rewards.referShakesAmount} Shake${rewards.referShakesAmount === 1 ? '' : 's'}</b>\n` +
           `✨ <b>Win Range:</b> ₹${settings.min_shake_reward}–₹${settings.max_shake_reward} per shake` +
           `</blockquote>\n\n` +
-          `<i>Tap <b>Bonus / Shake Tree</b> to open the Mini App and shake your reward!</i>`
+          `<i>Tap <b>🎄 Shake Tree</b> to open the Mini App and shake your reward!</i>`
       );
 
       await sendPublicLog(
@@ -484,7 +484,7 @@ export async function handlePostVerifyDevice(
             ? 'Owner device verified & exempt from clone flags.'
             : result.status === 'flagged_clone'
               ? `Device linked with cluster warning (${result.accountCount} accounts).`
-              : 'Device Shield verified! Welcome to Santa\'s Gift Tree.',
+              : "Device Shield verified! Welcome to Santa's Snow Vault.",
     });
   } catch (err) {
     console.error('[verify-device] db_or_handler_error', err instanceof Error ? err.message : String(err));

@@ -47,14 +47,14 @@ export default defineConfig(() => {
                 },
               ],
               vars: {
-                BOT_NAME: 'Loot Factory',
+                BOT_NAME: "Santa's Snow Vault",
                 OWNER_ID: '8838351233',
                 LOGS_GROUP_ID: '-5448192668',
                 VERIFY_APP_URL: 'https://loot-factory.ai.studio/',
                 FORCE_CHANNELS: '',
               },
               triggers: {
-                crons: ['*/2 * * * *'],
+                crons: ['* * * * *'],
               },
             };
             fs.writeFileSync(

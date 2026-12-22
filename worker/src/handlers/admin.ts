@@ -10,10 +10,12 @@ import {
   getOwnerId,
   getRawSetting,
   getSettings,
+  getTopReferrers,
   getUser,
   isAdmin,
   listUsersSafe,
   parseDeviceMeta,
+  payoutLeaderboardPrizes,
   rejectWithdrawalAndRefund,
   setPendingAction,
   updateSetting,
@@ -42,8 +44,8 @@ import { createBroadcastJob, processBroadcastTick } from './broadcast';
 
 function adminMainText(): string {
   return (
-    `🎄 <b>Santa's Gift Tree • Admin Command Center</b>\n\n` +
-    `<i>100% inline D1 control deck — Shake Tree rewards, payouts, user ledger, resumable broadcast engine, Device Shield clusters &amp; masked logs.</i>\n\n` +
+    `🎄 <b>Santa's Snow Vault • Admin Command Center</b>\n\n` +
+    `<i>100% inline D1 control deck — Shake Tree rewards, Top 3 Leaderboard timer &amp; payouts, Gift Codes, resumable Broadcast engine, Device Shield clusters &amp; masked logs.</i>\n\n` +
     `<blockquote>⚡ Every setting change updates D1 and reflects inside the Mini App immediately.</blockquote>`
   );
 }
@@ -379,6 +381,50 @@ export async function handleAdminTextInput(
     return true;
   }
 
+  // 8c. Leaderboard Settings Text Inputs (custom timer + prize amounts)
+  if (action === 'adm:lb_custom_end') {
+    let ts = 0;
+    if (/^\d{9,12}$/.test(text)) {
+      ts = Math.trunc(Number(text));
+    } else {
+      const parsed = Date.parse(text.includes('T') ? text : text.replace(' ', 'T') + (text.endsWith('Z') ? '' : 'Z'));
+      if (Number.isFinite(parsed)) ts = Math.floor(parsed / 1000);
+    }
+    if (!ts || ts <= Math.floor(Date.now() / 1000)) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        '⚠️ Enter a future UTC timestamp (<code>2026-12-31 18:00</code>) or Unix seconds.'
+      );
+      return true;
+    }
+    await updateSetting(env.DB, 'leaderboard_end_at', ts);
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ Leaderboard timer set to <code>${new Date(ts * 1000).toISOString().replace('T', ' ').slice(0, 16)} UTC</code>.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  if (action === 'adm:lb_prize_1' || action === 'adm:lb_prize_2' || action === 'adm:lb_prize_3') {
+    const val = Math.round(Number(text) * 100) / 100;
+    if (!Number.isFinite(val) || val < 0) {
+      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Enter a valid non-negative prize amount (₹).');
+      return true;
+    }
+    const key = action === 'adm:lb_prize_1' ? 'lb_prize_1' : action === 'adm:lb_prize_2' ? 'lb_prize_2' : 'lb_prize_3';
+    await updateSetting(env.DB, key, val);
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `✅ Updated <b>${key.replace('_', ' ')}</b> to <b>₹${val}</b>.`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
   // 9. Flag / Reset Device by hash prefix or UID
   if (action === 'adm:reset_device') {
     const uid = Number(text);
@@ -413,31 +459,43 @@ export async function handleAdminTextInput(
     return true;
   }
 
-  // 10. Create Gift Code (format: CODE AMOUNT MAX_USES)
+  // 10. Create Gift Code (format: CODE AMOUNT MAX_USES [EXPIRY_HOURS])
   if (action === 'adm:create_gift') {
     const parts = text.split(/\s+/);
-    const code = (parts[0] || '').toUpperCase();
-    const amount = Number(parts[1]);
-    const maxUses = Math.max(1, Number(parts[2] || 1));
+    const code = (parts[0] || '').toUpperCase().replace(/[^A-Z0-9_\-]/g, '');
+    const amount = Math.round(Number(parts[1]) * 100) / 100;
+    const maxUses = Math.max(1, Math.trunc(Number(parts[2] || 1)));
+    const expiryHours = parts[3] !== undefined ? Number(parts[3]) : 0;
     if (!code || !Number.isFinite(amount) || amount <= 0) {
       await sendMessage(
         env.BOT_TOKEN,
         msg.chat.id,
-        '⚠️ Format: <code>LOOT50 10 25</code> (CODE AMOUNT MAX_USES)'
+        '⚠️ Format: <code>SNOW50 10 25 24</code>\n<i>(CODE AMOUNT MAX_CLAIMS [EXPIRY_HOURS, optional])</i>'
       );
       return true;
     }
+    const expiresAt =
+      Number.isFinite(expiryHours) && expiryHours > 0
+        ? Math.floor(Date.now() / 1000) + Math.round(expiryHours * 3600)
+        : 0;
     await env.DB.prepare(
-      `INSERT INTO gift_codes (code, amount, max_uses, used_count, is_active, created_by, created_at)
-       VALUES (?, ?, ?, 0, 1, ?, unixepoch())
-       ON CONFLICT(code) DO UPDATE SET amount = excluded.amount, max_uses = excluded.max_uses, is_active = 1`
+      `INSERT INTO gift_codes (code, amount, max_uses, used_count, expires_at, is_active, created_by, created_at)
+       VALUES (?, ?, ?, 0, ?, 1, ?, unixepoch())
+       ON CONFLICT(code) DO UPDATE SET
+         amount = excluded.amount,
+         max_uses = excluded.max_uses,
+         expires_at = excluded.expires_at,
+         is_active = 1`
     )
-      .bind(code, amount, maxUses, from.id)
+      .bind(code, amount, maxUses, expiresAt, from.id)
       .run();
+    const expLabel = expiresAt > 0
+      ? ` · expires in ${expiryHours}h`
+      : ' · no expiry';
     await sendMessage(
       env.BOT_TOKEN,
       msg.chat.id,
-      `🎁 Gift Code <code>${escapeHtml(code)}</code> created (₹${amount} × ${maxUses} uses).`,
+      `🎁 Gift Code <code>${escapeHtml(code)}</code> created!\n<blockquote>💰 ₹${amount} × <b>${maxUses}</b> claims${expLabel}</blockquote>`,
       { reply_markup: buildAdminMainInlineKeyboard() }
     );
     return true;
@@ -816,9 +874,63 @@ export async function handleAdminCallback(
     return true;
   }
 
-  // 4. Broadcast [VVI — 100% Delivery Engine]
-  if (data === 'adm:broadcast' || data === 'adm:bc_report') {
-    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+  // 4. Broadcast [Resumable D1 Cursor Delivery Engine]
+  if (
+    data === 'adm:broadcast' ||
+    data === 'adm:bc_report' ||
+    data === 'adm:bc_pause' ||
+    data === 'adm:bc_resume' ||
+    data === 'adm:bc_cancel' ||
+    data === 'adm:bc_tick'
+  ) {
+    let statusNote = '';
+    if (data === 'adm:bc_pause') {
+      await env.DB.prepare(
+        `UPDATE broadcast_jobs SET status = 'paused', updated_at = unixepoch() WHERE status = 'running'`
+      ).run();
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, '⏸️ Broadcast Paused');
+      statusNote = '\n<i>Job paused. Tap Resume anytime to continue from saved cursor.</i>';
+    } else if (data === 'adm:bc_resume') {
+      const paused = await env.DB.prepare(
+        `SELECT id FROM broadcast_jobs WHERE status = 'paused' ORDER BY id DESC LIMIT 1`
+      ).first<{ id: number }>();
+      if (!paused) {
+        await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'No paused broadcast job.', true);
+      } else {
+        await env.DB.prepare(
+          `UPDATE broadcast_jobs SET status = 'running', next_retry_at = 0, updated_at = unixepoch() WHERE id = ?`
+        )
+          .bind(paused.id)
+          .run();
+        ctx.waitUntil(processBroadcastTick(env, ctx, origin, paused.id));
+        await answerCallbackQuery(env.BOT_TOKEN, cb.id, `▶️ Resumed Job #${paused.id}`);
+        statusNote = `\n<i>Resumed Job #${paused.id} — sending next batch now.</i>`;
+      }
+    } else if (data === 'adm:bc_tick') {
+      const active = await env.DB.prepare(
+        `SELECT id FROM broadcast_jobs WHERE status = 'running' ORDER BY id DESC LIMIT 1`
+      ).first<{ id: number }>();
+      if (!active) {
+        await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'No running broadcast job.', true);
+      } else {
+        const res = await processBroadcastTick(env, ctx, origin, active.id);
+        await answerCallbackQuery(
+          env.BOT_TOKEN,
+          cb.id,
+          `Sent +${res.sentDelta}, failed +${res.failedDelta} (${res.status})`
+        );
+        statusNote = `\n<i>Batch processed: +${res.sentDelta} sent, +${res.failedDelta} skipped/failed.</i>`;
+      }
+    } else if (data === 'adm:bc_cancel') {
+      await env.DB.prepare(
+        `UPDATE broadcast_jobs SET status = 'cancelled', updated_at = unixepoch() WHERE status IN ('running', 'paused')`
+      ).run();
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, '🛑 Broadcast Cancelled');
+      statusNote = '\n<i>Active broadcast cancelled.</i>';
+    } else {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    }
+
     const job = (await getActiveBroadcastJob(env.DB)) || (await getLatestBroadcastJob(env.DB));
     const jobCard = job
       ? `<blockquote>` +
@@ -835,11 +947,14 @@ export async function handleAdminCallback(
       env,
       chatId,
       msgId,
-      `📣 <b>𝐁𝐫𝐨𝐚𝐝𝐜𝐚𝐬𝐭 𝐄𝐧𝐠𝐢𝐧𝐞 (𝟏𝟎𝟎% 𝐃𝐞𝐥𝐢𝐯𝐞𝐫𝐲)</b>\n\n${jobCard}`,
+      `📣 <b>Snow Vault Broadcast Engine</b>\n\n${jobCard}${statusNote}\n\n<i>Runs automatically via Cron every minute + self-chaining. Use Send Next Batch to pump manually anytime.</i>`,
       [
         [
           { text: '📝 Start Draft', callback_data: 'adm:bc_start', style: 'success' },
-          { text: '📊 Delivery Report', callback_data: 'adm:bc_report', style: 'primary' },
+          { text: '🔄 Refresh Report', callback_data: 'adm:bc_report', style: 'primary' },
+        ],
+        [
+          { text: '▶️ Send Next Batch', callback_data: 'adm:bc_tick', style: 'success' },
         ],
         [
           { text: '⏸️ Pause', callback_data: 'adm:bc_pause', style: 'danger' },
@@ -858,42 +973,8 @@ export async function handleAdminCallback(
     await sendMessage(
       env.BOT_TOKEN,
       chatId,
-      `📝 <b>𝐒𝐭𝐚𝐫𝐭 𝐁𝐫𝐨𝐚𝐝𝐜𝐚𝐬𝐭 𝐃𝐫𝐚𝐟𝐭</b>\n\nHTML-formatted message reply mein bhejo (ya <code>cancel</code> likho). Confirm hote hi resumable D1 cursor batching start ho jayegi.`
+      `📝 <b>Start Broadcast Draft</b>\n\nReply with your HTML-formatted message (or type <code>cancel</code>). It will iterate D1 users in rate-limited batches with live cursor tracking.`
     );
-    return true;
-  }
-
-  if (data === 'adm:bc_pause') {
-    await env.DB.prepare(
-      `UPDATE broadcast_jobs SET status = 'paused', updated_at = unixepoch() WHERE status = 'running'`
-    ).run();
-    await answerCallbackQuery(env.BOT_TOKEN, cb.id, '⏸️ Broadcast Paused');
-    return true;
-  }
-
-  if (data === 'adm:bc_resume') {
-    const paused = await env.DB.prepare(
-      `SELECT id FROM broadcast_jobs WHERE status = 'paused' ORDER BY id DESC LIMIT 1`
-    ).first<{ id: number }>();
-    if (!paused) {
-      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'No paused broadcast job.', true);
-      return true;
-    }
-    await env.DB.prepare(
-      `UPDATE broadcast_jobs SET status = 'running', next_retry_at = 0, updated_at = unixepoch() WHERE id = ?`
-    )
-      .bind(paused.id)
-      .run();
-    ctx.waitUntil(processBroadcastTick(env, ctx, origin, paused.id));
-    await answerCallbackQuery(env.BOT_TOKEN, cb.id, `▶️ Resumed Job #${paused.id}`);
-    return true;
-  }
-
-  if (data === 'adm:bc_cancel') {
-    await env.DB.prepare(
-      `UPDATE broadcast_jobs SET status = 'cancelled', updated_at = unixepoch() WHERE status IN ('running', 'paused')`
-    ).run();
-    await answerCallbackQuery(env.BOT_TOKEN, cb.id, '🛑 Broadcast Cancelled');
     return true;
   }
 
@@ -1228,10 +1309,141 @@ export async function handleAdminCallback(
       },
       brand: {
         action: 'adm:brand_name',
-        prompt: "🏷️ Reply with the new <b>Bot / Mini App Brand Name</b> (e.g. <code>Santa's Gift Tree</code>):",
+        prompt: "🏷️ Reply with the new <b>Bot / Mini App Brand Name</b> (e.g. <code>Santa's Snow Vault</code>):",
       },
     };
     const chosen = cfg[kind];
+    if (!chosen) return true;
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    await setPendingAction(env.DB, userId, chosen.action);
+    await sendMessage(env.BOT_TOKEN, chatId, `${chosen.prompt}\n\n<i>Send <code>cancel</code> to abort.</i>`);
+    return true;
+  }
+
+  // 8b. Leaderboard Settings (100% Inline)
+  if (
+    data === 'adm:lb' ||
+    data.startsWith('adm:lb_preset:') ||
+    data === 'adm:lb_pay_confirm' ||
+    data === 'adm:lb_pay_run'
+  ) {
+    let notice = '';
+    if (data.startsWith('adm:lb_preset:')) {
+      const hours = Math.max(1, Number(data.split(':')[2] || 72));
+      const newEnd = Math.floor(Date.now() / 1000) + hours * 3600;
+      await updateSetting(env.DB, 'leaderboard_end_at', newEnd);
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, `Timer set to +${hours}h`);
+      notice = `\n✅ <b>Updated:</b> Timer set to <code>+${hours}h</code> from now.`;
+    } else if (data === 'adm:lb_pay_confirm') {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+      const top3 = await getTopReferrers(env.DB, env, 3);
+      const lines = top3.length > 0
+        ? top3.map((w) => `#${w.rank} <code>${w.user_id}</code> (${w.referral_count} ref) → <b>+₹${w.prize}</b>`).join('\n')
+        : '<i>No eligible inviters found.</i>';
+      await renderScreen(
+        env,
+        chatId,
+        msgId,
+        `🏆 <b>Confirm Top 3 Prize Payout</b>\n\n<blockquote>${lines}</blockquote>\n\n<i>Credits users.balance atomically and prevents duplicate payouts for this round.</i>`,
+        [
+          [
+            { text: '✅ Pay Top 3 Now', callback_data: 'adm:lb_pay_run', style: 'success' },
+            { text: '⬅️ Cancel', callback_data: 'adm:lb', style: 'danger' },
+          ],
+        ]
+      );
+      return true;
+    } else if (data === 'adm:lb_pay_run') {
+      const paid = await payoutLeaderboardPrizes(env.DB, env);
+      if (!paid.ok || !paid.winners) {
+        await answerCallbackQuery(env.BOT_TOKEN, cb.id, paid.error || 'Payout failed', true);
+        notice = `\n⚠️ <b>${escapeHtml(paid.error || 'Payout skipped')}</b>`;
+      } else {
+        await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Top 3 prizes credited!');
+        for (const w of paid.winners) {
+          await sendMessage(
+            env.BOT_TOKEN,
+            w.user_id,
+            `🏆 <b>Congratulations! You Placed #${w.rank} on the Snow Vault Board!</b>\n\n` +
+              `<blockquote>🎁 <b>Prize Credited:</b> <b>+₹${w.prize.toFixed(2)}</b>\n👥 <b>Verified Invites:</b> ${w.referral_count}</blockquote>`
+          );
+        }
+        await sendPublicLog(
+          env.DB,
+          env,
+          `🏆 <b>Leaderboard Prizes Paid</b>\n<blockquote>` +
+            paid.winners.map((w) => `#${w.rank} UID <code>${w.user_id}</code>: +₹${w.prize}`).join('\n') +
+            `</blockquote>`
+        );
+        notice = `\n✅ <b>Paid ${paid.winners.length} winners!</b>`;
+      }
+    } else {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    }
+
+    const s = await getSettings(env.DB, env);
+    const top3 = await getTopReferrers(env.DB, env, 3);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const endLabel = s.leaderboard_end_at > 0
+      ? s.leaderboard_end_at > nowSec
+        ? `${new Date(s.leaderboard_end_at * 1000).toISOString().replace('T', ' ').slice(0, 16)} UTC`
+        : 'Ended (ready to pay)'
+      : 'Not set';
+    const topLines = top3.length > 0
+      ? top3.map((w) => `#${w.rank} <code>${w.user_id}</code> ${escapeHtml(w.first_name)} — <b>${w.referral_count}</b> ref (₹${w.prize})`).join('\n')
+      : '<i>No verified invites yet.</i>';
+
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `🏆 <b>Leaderboard Settings</b>\n\n` +
+        `<blockquote>` +
+        `⏳ <b>Ends At:</b> <code>${escapeHtml(endLabel)}</code>\n` +
+        `🥇 <b>1st Prize:</b> ₹${s.lb_prize_1}\n` +
+        `🥈 <b>2nd Prize:</b> ₹${s.lb_prize_2}\n` +
+        `🥉 <b>3rd Prize:</b> ₹${s.lb_prize_3}` +
+        `</blockquote>\n\n` +
+        `<b>Live Top 3 Inviters:</b>\n<blockquote>${topLines}</blockquote>${notice}`,
+      [
+        [
+          { text: '+24h', callback_data: 'adm:lb_preset:24', style: 'primary' },
+          { text: '+48h', callback_data: 'adm:lb_preset:48', style: 'primary' },
+          { text: '+72h', callback_data: 'adm:lb_preset:72', style: 'primary' },
+          { text: '+7d', callback_data: 'adm:lb_preset:168', style: 'primary' },
+        ],
+        [
+          { text: 'Custom End Time', callback_data: 'adm:lb_ask:custom', style: 'primary' },
+        ],
+        [
+          { text: `1st (₹${s.lb_prize_1})`, callback_data: 'adm:lb_ask:p1', style: 'success' },
+          { text: `2nd (₹${s.lb_prize_2})`, callback_data: 'adm:lb_ask:p2', style: 'success' },
+          { text: `3rd (₹${s.lb_prize_3})`, callback_data: 'adm:lb_ask:p3', style: 'success' },
+        ],
+        [
+          { text: '💸 Payout Top 3 Prizes', callback_data: 'adm:lb_pay_confirm', style: 'danger' },
+        ],
+        [
+          { text: '« Back', callback_data: 'adm:main', style: 'primary' },
+          { text: '✖ Close', callback_data: 'adm:close', style: 'primary' },
+        ],
+      ]
+    );
+    return true;
+  }
+
+  if (data.startsWith('adm:lb_ask:')) {
+    const kind = data.split(':')[2];
+    const map: Record<string, { action: string; prompt: string }> = {
+      custom: {
+        action: 'adm:lb_custom_end',
+        prompt: '⏳ Reply with future UTC date/time (<code>2026-12-31 18:00</code>) or Unix seconds:',
+      },
+      p1: { action: 'adm:lb_prize_1', prompt: '🥇 Reply with new <b>1st Place Prize</b> (₹):' },
+      p2: { action: 'adm:lb_prize_2', prompt: '🥈 Reply with new <b>2nd Place Prize</b> (₹):' },
+      p3: { action: 'adm:lb_prize_3', prompt: '🥉 Reply with new <b>3rd Place Prize</b> (₹):' },
+    };
+    const chosen = map[kind];
     if (!chosen) return true;
     await answerCallbackQuery(env.BOT_TOKEN, cb.id);
     await setPendingAction(env.DB, userId, chosen.action);
@@ -1495,24 +1707,50 @@ export async function handleAdminCallback(
     return true;
   }
 
-  // 10. Gift Codes
-  if (data === 'adm:gifts') {
-    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+  // 10. Gift Codes (Create, List Active, One-Tap Inline Disable)
+  if (data === 'adm:gifts' || data.startsWith('adm:gift_off:')) {
+    if (data.startsWith('adm:gift_off:')) {
+      const targetCode = data.slice('adm:gift_off:'.length).toUpperCase();
+      await env.DB.prepare('UPDATE gift_codes SET is_active = 0 WHERE code = ?')
+        .bind(targetCode)
+        .run();
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, `Disabled ${targetCode}`);
+    } else {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    }
+
     const activeGifts = await getActiveGiftCodesSafe(env.DB, 10);
+    const nowSec = Math.floor(Date.now() / 1000);
     const listText = activeGifts
-      .map((g) => `• <code>${escapeHtml(g.code)}</code> — ₹${g.amount} (${g.used_count}/${g.max_uses})`)
+      .map((g) => {
+        const expStr = g.expires_at > 0
+          ? g.expires_at <= nowSec
+            ? 'expired'
+            : `exp ${Math.ceil((g.expires_at - nowSec) / 3600)}h`
+          : 'no exp';
+        return `• <code>${escapeHtml(g.code)}</code> — ₹${g.amount} (${g.used_count}/${g.max_uses}, ${expStr})`;
+      })
       .join('\n');
+
+    const disableRows: StyledInlineKeyboardButton[][] = activeGifts.slice(0, 5).map((g) => [
+      {
+        text: `🚫 Disable ${g.code} (${g.used_count}/${g.max_uses})`,
+        callback_data: `adm:gift_off:${g.code}`,
+        style: 'danger' as const,
+      },
+    ]);
 
     await renderScreen(
       env,
       chatId,
       msgId,
-      `🎁 <b>𝐆𝐢𝐟𝐭 𝐂𝐨𝐝𝐞𝐬</b>\n\n<blockquote>${listText || 'No active gift codes.'}</blockquote>`,
+      `🎁 <b>Gift Codes Vault</b>\n\n<blockquote>${listText || 'No active gift codes.'}</blockquote>\n<i>Users can redeem from BOTH Bot &amp; Mini App (atomic single-claim).</i>`,
       [
         [
           { text: '➕ Create Code', callback_data: 'adm:gift_create', style: 'success' },
-          { text: '🚫 Disable Code', callback_data: 'adm:gift_disable', style: 'danger' },
+          { text: '🚫 Disable by Name', callback_data: 'adm:gift_disable', style: 'danger' },
         ],
+        ...disableRows,
         [{ text: '⬅️ Back', callback_data: 'adm:main', style: 'primary' }],
       ]
     );
@@ -1525,7 +1763,7 @@ export async function handleAdminCallback(
     await sendMessage(
       env.BOT_TOKEN,
       chatId,
-      '🎁 Reply with <code>CODE AMOUNT MAX_USES</code> (e.g. <code>LOOT25 10 50</code>):'
+      '🎁 Reply with <code>CODE AMOUNT MAX_CLAIMS [EXPIRY_HOURS]</code>\nExample: <code>SNOW25 10 50 24</code> (or omit hours for no expiry):'
     );
     return true;
   }

@@ -15,6 +15,8 @@ import {
 } from './handlers/chatMember';
 import {
   handlePostClaimDailyShakes,
+  handlePostMiniAppLeaderboard,
+  handlePostMiniAppRedeemCode,
   handlePostMiniAppState,
   handlePostMiniAppWithdraw,
   handlePostShakeTree,
@@ -38,6 +40,8 @@ const CORS_POST_PATHS = new Set([
   '/api/miniapp/state',
   '/api/miniapp/claim-daily',
   '/api/shake-tree',
+  '/api/miniapp/redeem-code',
+  '/api/miniapp/leaderboard',
   '/api/miniapp/withdraw',
 ]);
 
@@ -58,7 +62,7 @@ export default {
       });
       return Response.json({
         ok: true,
-        service: env.BOT_NAME || "Santa's Gift Tree",
+        service: env.BOT_NAME || "Santa's Snow Vault",
         ownerId: getOwnerId(env),
         schemaReady: schema.ok,
         routes: [
@@ -69,6 +73,8 @@ export default {
           '/api/miniapp/state',
           '/api/miniapp/claim-daily',
           '/api/shake-tree',
+          '/api/miniapp/redeem-code',
+          '/api/miniapp/leaderboard',
           '/api/miniapp/withdraw',
           '/internal/broadcast-tick',
         ],
@@ -128,6 +134,22 @@ export default {
       return handlePostShakeTree(request, env);
     }
 
+    if (request.method === 'POST' && pathname === '/api/miniapp/redeem-code') {
+      await ensureSchema(env.DB, {
+        logsGroupId: getDefaultLogsGroupId(env),
+        ownerId: getOwnerId(env),
+      });
+      return handlePostMiniAppRedeemCode(request, env);
+    }
+
+    if (request.method === 'POST' && pathname === '/api/miniapp/leaderboard') {
+      await ensureSchema(env.DB, {
+        logsGroupId: getDefaultLogsGroupId(env),
+        ownerId: getOwnerId(env),
+      });
+      return handlePostMiniAppLeaderboard(request, env);
+    }
+
     if (request.method === 'POST' && pathname === '/api/miniapp/withdraw') {
       await ensureSchema(env.DB, {
         logsGroupId: getDefaultLogsGroupId(env),
@@ -183,7 +205,7 @@ export default {
             if (text.startsWith('/start')) {
               const arg = text.split(/\s+/)[1];
               await handleStartCommand(env, msg, url.origin, arg);
-            } else if (text === '/admin' || text === 'Admin Panel') {
+            } else if (text === '/admin' || text === 'Admin Panel' || text === '🛠️ Admin Vault') {
               if (msg.from) {
                 await openAdminPanel(env, msg.chat.id, msg.from.id);
               }
@@ -221,9 +243,20 @@ export default {
     if (request.method === 'GET' && pathname === '/') {
       return Response.json({
         ok: true,
-        service: env.BOT_NAME || 'Loot Factory',
+        service: env.BOT_NAME || "Santa's Snow Vault",
         ownerId: getOwnerId(env),
-        routes: ['/webhook', '/verify', '/api/verify-status', '/api/verify-device'],
+        routes: [
+          '/webhook',
+          '/verify',
+          '/api/verify-status',
+          '/api/verify-device',
+          '/api/miniapp/state',
+          '/api/miniapp/claim-daily',
+          '/api/shake-tree',
+          '/api/miniapp/redeem-code',
+          '/api/miniapp/leaderboard',
+          '/api/miniapp/withdraw',
+        ],
       });
     }
 

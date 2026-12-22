@@ -5,7 +5,7 @@
  * STRICT TELEGRAM MINI APP GATE:
  * - Verifies `window.Telegram?.WebApp?.initData` is present and non-empty.
  * - If opened outside Telegram in a normal browser, renders a clean locked screen
- *   ("Open inside Loot Factory Telegram Mini App") and blocks submission.
+ *   ("Open inside Santa's Snow Vault Telegram Mini App") and blocks submission.
  * - Inside Telegram, fetches live status from POST /api/verify-status, collects
  *   strict hardware/GPU/audio/canvas/storage signals, computes deterministic SHA-256
  *   `device_hash`, displays a copyable hash readout (no raw JSON dumps), and POSTs
@@ -19,7 +19,7 @@ export function renderVerifyAppHtml(initialUid: string): string {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Loot Factory — Device Shield</title>
+  <title>Santa's Snow Vault — Device Shield</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -454,7 +454,7 @@ export function renderVerifyAppHtml(initialUid: string): string {
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
           </svg>
         </div>
-        <span class="brand-title">Loot Factory</span>
+        <span class="brand-title">Santa's Snow Vault</span>
       </div>
       <span class="uid-meta" id="uidDisplay">Device Shield</span>
     </div>
@@ -467,12 +467,12 @@ export function renderVerifyAppHtml(initialUid: string): string {
           <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
         </svg>
       </div>
-      <div class="lock-title">Open inside Loot Factory Telegram Mini App</div>
+      <div class="lock-title">Open inside Santa's Snow Vault Telegram Mini App</div>
       <p class="lock-copy">
         Direct browser access is blocked. Device verification requires a cryptographically signed Telegram Mini App session.
       </p>
       <div class="lock-steps">
-        1. Open the <strong>Loot Factory</strong> bot inside Telegram.<br/>
+        1. Open the <strong>Santa's Snow Vault</strong> bot inside Telegram.<br/>
         2. Join all required Force-Join channels.<br/>
         3. Tap <strong>Open Device Shield</strong> from the bot to launch securely.
       </div>
@@ -537,7 +537,7 @@ export function renderVerifyAppHtml(initialUid: string): string {
       <div class="status-panel" id="statusPanel"></div>
 
       <button class="btn btn-primary" id="verifyBtn" disabled>Preparing Shield...</button>
-      <button class="btn btn-secondary" id="closeBtn">Return to Loot Factory Bot</button>
+      <button class="btn btn-secondary" id="closeBtn">Return to Santa's Snow Vault Bot</button>
 
       <p class="foot-note">
         Protected by Telegram initData HMAC-SHA256 &amp; multi-layer clone detection.

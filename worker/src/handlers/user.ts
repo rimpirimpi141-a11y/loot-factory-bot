@@ -5,6 +5,7 @@ import {
   getActiveForceChannels,
   getOwnerId,
   getSettings,
+  getTopReferrers,
   getUser,
   isUserDeviceVerificationValid,
   normalizeUserId,
@@ -28,6 +29,7 @@ import {
   buildUserReplyKeyboard,
   buildVerifyGateInlineKeyboard,
   formatBalanceCard,
+  formatLeaderboardCard,
   formatReferCard,
   formatWelcomeCard,
 } from '../ui';
@@ -49,7 +51,7 @@ export async function getBotUsername(botToken: string): Promise<string> {
   } catch {
     // fallback
   }
-  return 'LootFactoryBot';
+  return 'SantasSnowVaultBot';
 }
 
 export function resolveVerifyUrl(env: Env, origin: string, userId: number): string {
@@ -264,13 +266,13 @@ export async function handleStartCommand(
     await sendMessage(
       env.BOT_TOKEN,
       msg.chat.id,
-      `🎅 <b>Your Sleigh Pass Is Ready!</b>\n<i>Tap below to launch the interactive Christmas Tree and claim your daily shake${settings.daily_bonus_shakes === 1 ? '' : 's'}!</i>`,
+      `🎅 <b>Your Snow Vault Pass Is Ready!</b>\n<i>Tap below to launch the interactive Christmas Tree and unwrap your daily shake${settings.daily_bonus_shakes === 1 ? '' : 's'}!</i>`,
       {
         reply_markup: {
           inline_keyboard: [
             [
               {
-                text: '🎄 Open Santa\'s Gift Tree',
+                text: "🎄 Open Santa's Snow Vault",
                 web_app: { url: verifyUrl },
                 style: 'success',
               },
@@ -312,12 +314,21 @@ export async function handleUserTextAction(
       await sendMessage(env.BOT_TOKEN, msg.chat.id, '❌ <i>Gift code claim cancelled.</i>');
       return true;
     }
+    const devCheckGift = await syncAndCheckDeviceVerification(env, user.user_id, settings);
+    if (user.user_id !== getOwnerId(env) && (devCheckGift.user.channel_verified !== 1 || !devCheckGift.deviceValid)) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        '🔒 Please join all required channels and verify your device with Device Shield before redeeming gift codes.'
+      );
+      return true;
+    }
     const res = await redeemGiftCode(env.DB, user.user_id, text);
     if (!res.ok) {
       await sendMessage(
         env.BOT_TOKEN,
         msg.chat.id,
-        `❌ <b>𝐆𝐢𝐟𝐭 𝐂𝐨𝐝𝐞 𝐑𝐞𝐣𝐞𝐜𝐭𝐞𝐝</b>\n\n` +
+        `❌ <b>Gift Code Rejected</b>\n\n` +
           `<blockquote>🏷️ <b>Code:</b> <code>${escapeHtml(text.toUpperCase())}</code>\n⚠️ <b>Reason:</b> ${escapeHtml(res.error)}</blockquote>`
       );
       return true;
@@ -325,13 +336,18 @@ export async function handleUserTextAction(
     await sendMessage(
       env.BOT_TOKEN,
       msg.chat.id,
-      `🎁 <b>𝐆𝐢𝐟𝐭 𝐃𝐫𝐨𝐩 𝐔𝐧𝐥𝐨𝐜𝐤𝐞𝐝!</b>\n\n` +
-        `<i>Kya baat hai — code bilkul genuine tha!</i>\n\n` +
+      `🎁 <b>Gift Code Unlocked!</b>\n\n` +
+        `<i>Holiday magic confirmed — credited instantly to your vault!</i>\n\n` +
         `<blockquote>` +
-        `🏷️ <b>Gift Code:</b> <code>${escapeHtml(text.toUpperCase())}</code>\n` +
-        `💰 <b>Wallet Credit:</b> <b>+₹${Number(res.amount).toFixed(2)}</b>\n` +
-        `💵 <b>Updated Balance:</b> <b>₹${(user.balance + Number(res.amount)).toFixed(2)}</b>` +
+        `🏷️ <b>Code:</b> <code>${escapeHtml(text.toUpperCase())}</code>\n` +
+        `💰 <b>Vault Credit:</b> <b>+₹${Number(res.amount).toFixed(2)}</b>\n` +
+        `💵 <b>Updated Balance:</b> <b>₹${Number(res.balance ?? user.balance + Number(res.amount)).toFixed(2)}</b>` +
         `</blockquote>`
+    );
+    await sendPublicLog(
+      env.DB,
+      env,
+      `🎟️ <b>Gift Code Redeemed</b>\n<blockquote>🆔 <b>UID:</b> <code>${user.user_id}</code>\n🏷️ <b>Code:</b> <code>${escapeHtml(text.toUpperCase())}</code>\n💰 <b>Amount:</b> +₹${Number(res.amount).toFixed(2)}</blockquote>`
     );
     return true;
   }
@@ -433,23 +449,63 @@ export async function handleUserTextAction(
   }
 
   switch (text) {
+    case '💰 My Vault':
     case 'Balance': {
       await sendMessage(env.BOT_TOKEN, msg.chat.id, formatBalanceCard(user, settings));
       return true;
     }
 
+    case '🎟️ Gift Code':
     case 'Gift code': {
       await setPendingAction(env.DB, user.user_id, 'awaiting_gift_code');
       await sendMessage(
         env.BOT_TOKEN,
         msg.chat.id,
-        `🎁 <b>Holiday Gift Code Vault</b>\n\n` +
+        `🎟️ <b>Holiday Gift Code Vault</b>\n\n` +
           `<i>Have a secret Christmas drop code?</i>\n` +
-          `Send your code below (example: <code>XMAS25</code>) or reply <code>cancel</code>:`
+          `Reply with your code below (example: <code>SNOW25</code>) or type <code>cancel</code>:`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: '📢 Daily Gift Codes',
+                  url: settings.daily_gift_channel_url || 'https://t.me/smartmoneyboost2',
+                  style: 'primary',
+                },
+              ],
+            ],
+          },
+        }
       );
       return true;
     }
 
+    case '🏆 Top 3 Board': {
+      const top3 = await getTopReferrers(env.DB, env, 3);
+      const verifyUrl = resolveVerifyUrl(env, origin, user.user_id);
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        formatLeaderboardCard(top3, settings),
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: '🏆 View Live Podium in Mini App',
+                  web_app: { url: verifyUrl },
+                  style: 'success',
+                },
+              ],
+            ],
+          },
+        }
+      );
+      return true;
+    }
+
+    case '🎄 Shake Tree':
     case 'Bonus / Shake Tree':
     case 'Bonus': {
       const syncBonus = await syncChannelVerification(env, user);
@@ -474,7 +530,7 @@ export async function handleUserTextAction(
           msg.chat.id,
           devCheckBonus.reverifyRequired
             ? `♻️ <b>Quick Shield Refresh Needed!</b>\n\n<i>Please re-verify your device once to keep shaking ${escapeHtml(settings.bot_brand_name)}:</i>`
-            : `🔒 <b>Unlock Santa's Gift Tree!</b>\n\n<i>Join our required channels and clear Device Shield first — then unwrap <b>₹${settings.min_shake_reward}–₹${settings.max_shake_reward}</b> per shake!</i>`,
+            : `🔒 <b>Unlock ${escapeHtml(settings.bot_brand_name)}!</b>\n\n<i>Join our required channels and clear Device Shield first — then unwrap <b>₹${settings.min_shake_reward}–₹${settings.max_shake_reward}</b> per shake!</i>`,
           {
             reply_markup: buildVerifyGateInlineKeyboard(
               syncBonus.channels,
@@ -499,14 +555,14 @@ export async function handleUserTextAction(
         env.BOT_TOKEN,
         msg.chat.id,
         `🎄 <b>${escapeHtml(settings.bot_brand_name)} Is Waiting!</b>\n\n` +
-          `<i>“Shake gently, dream brightly — every box hides a guaranteed holiday surprise.”</i>\n\n` +
+          `<i>“Shake the snowy pine, catch your tumbling gift, and unwrap guaranteed holiday cash.”</i>\n\n` +
           `<blockquote>` +
           `🎁 <b>Shakes Available:</b> <b>${freshBonusUser.shakes_balance}</b>\n` +
           `✨ <b>Daily Bonus Shake:</b> ${dailyStatus}\n` +
           `💸 <b>Reward Per Shake:</b> <b>₹${settings.min_shake_reward}–₹${settings.max_shake_reward}</b>\n` +
-          `💰 <b>Wallet Balance:</b> <b>₹${freshBonusUser.balance.toFixed(2)}</b>` +
+          `💰 <b>Vault Balance:</b> <b>₹${freshBonusUser.balance.toFixed(2)}</b>` +
           `</blockquote>\n\n` +
-          `<i>Tap below to open the animated Christmas Tree Mini App, shake the branches, and tap your falling gift!</i>`,
+          `<i>Tap below to open the snowy Mini App, shake the branches, and tap your falling gift!</i>`,
         {
           reply_markup: {
             inline_keyboard: [
@@ -524,13 +580,14 @@ export async function handleUserTextAction(
       return true;
     }
 
+    case '💸 Withdraw':
     case 'Wallet / Withdraw':
     case 'Wallet': {
       const verifyUrl = resolveVerifyUrl(env, origin, user.user_id);
       await sendMessage(
         env.BOT_TOKEN,
         msg.chat.id,
-        `🏦 <b>${escapeHtml(settings.bot_brand_name)} • Wallet &amp; Payouts</b>\n\n` +
+        `💸 <b>${escapeHtml(settings.bot_brand_name)} • Vault &amp; Payouts</b>\n\n` +
           `<i>Both bot and Mini App stay synced in real time with instant UPI queue tracking:</i>\n\n` +
           `<blockquote>` +
           `🆔 <b>UID:</b> <code>${user.user_id}</code>\n` +
@@ -556,7 +613,7 @@ export async function handleUserTextAction(
               ],
               [
                 {
-                  text: '🎄 Open Wallet in Mini App',
+                  text: '🎒 Open Vault in Mini App',
                   web_app: { url: verifyUrl },
                   style: 'primary',
                 },
@@ -568,6 +625,7 @@ export async function handleUserTextAction(
       return true;
     }
 
+    case '✨ Rules':
     case 'Support / Rules':
     case 'Bot stats': {
       const stats = await env.DB.prepare(
@@ -587,13 +645,14 @@ export async function handleUserTextAction(
       await sendMessage(
         env.BOT_TOKEN,
         msg.chat.id,
-        `📜 <b>${escapeHtml(settings.bot_brand_name)} • Rules &amp; Live Pulse</b>\n\n` +
+        `✨ <b>${escapeHtml(settings.bot_brand_name)} • Rules &amp; Live Pulse</b>\n\n` +
           `<blockquote>` +
           `1️⃣ <b>One Device, One Account:</b> Multi-accounts or emulators are blocked by Device Shield.\n` +
-          `2️⃣ <b>Stay Joined:</b> Keep all Force Channels joined to unlock shakes and withdrawals.\n` +
-          `3️⃣ <b>Refer = +${settings.refer_shakes} Shake:</b> Friends must join &amp; verify. Open the Mini App to shake your reward!\n` +
+          `2️⃣ <b>Stay Joined:</b> Keep all Force Channels joined to unlock shakes, codes, and withdrawals.\n` +
+          `3️⃣ <b>Invite = +${settings.refer_shakes} Shake:</b> Friends must join &amp; verify. Shake in the Mini App to claim cash!\n` +
           `4️⃣ <b>Guaranteed Gifts:</b> Every shake drops <b>₹${settings.min_shake_reward}–₹${settings.max_shake_reward}</b>.\n` +
-          `5️⃣ <b>UPI Payouts:</b> Minimum withdrawal is <b>₹${settings.min_withdraw}</b>.` +
+          `5️⃣ <b>Top 3 Board:</b> Prizes ₹${settings.lb_prize_1} / ₹${settings.lb_prize_2} / ₹${settings.lb_prize_3}.\n` +
+          `6️⃣ <b>UPI Payouts:</b> Minimum withdrawal is <b>₹${settings.min_withdraw}</b>.` +
           `</blockquote>\n\n` +
           `📊 <b>Live Community Stats:</b>\n` +
           `• Players: <b>${Number(stats?.total_users ?? 0)}</b> (${Number(stats?.verified_users ?? 0)} verified)\n` +
@@ -603,6 +662,7 @@ export async function handleUserTextAction(
       return true;
     }
 
+    case '🎁 Invite & Shakes':
     case 'Refer & Earn':
     case 'Refer': {
       const botUsername = await getBotUsername(env.BOT_TOKEN);

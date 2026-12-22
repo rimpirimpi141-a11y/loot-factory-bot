@@ -138,6 +138,22 @@ export interface BotSettings {
   logs_enabled: boolean;
   logs_channel_id: string;
   strict_force_join: boolean;
+  season_epoch: number;
+  leaderboard_end_at: number;
+  lb_prize_1: number;
+  lb_prize_2: number;
+  lb_prize_3: number;
+  lb_last_paid_epoch: number;
+  daily_gift_channel_url: string;
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  user_id: number;
+  first_name: string;
+  username: string | null;
+  referral_count: number;
+  prize: number;
 }
 
 export interface UserRow {
@@ -217,6 +233,7 @@ export interface GiftCodeRow {
   amount: number;
   max_uses: number;
   used_count: number;
+  expires_at: number;
   is_active: number;
   created_by: number | null;
   created_at: number;

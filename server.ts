@@ -57,9 +57,15 @@ const simDevices = new Map<string, SimDevice>();
 const simVerifiedUsers = new Map<number, SimUserRecord>();
 const simShakeLogs: SimShakeLog[] = [];
 const simWithdrawals: SimWithdrawal[] = [];
+const simGiftCodes = new Map<string, { code: string; amount: number; max_uses: number; used_count: number; expires_at: number; is_active: boolean }>([
+  ['SNOW50', { code: 'SNOW50', amount: 50, max_uses: 100, used_count: 0, expires_at: 0, is_active: true }],
+]);
+const simGiftCodeClaims = new Set<string>();
 let nextShakeLogId = 1;
 let nextWithdrawalId = 1;
 const requireReverifyEpoch = 0;
+const simSeasonEpoch = 1;
+const simLeaderboardEndAt = Math.floor(Date.now() / 1000) + 72 * 3600;
 
 function getOrCreateSimUser(uid: number): SimUserRecord {
   let user = simVerifiedUsers.get(uid);
@@ -189,7 +195,7 @@ function resolveAuthenticatedUid(
     ok: false,
     statusCode: 403,
     reason: 'missing_init_data',
-    error: 'Open inside Loot Factory Telegram Mini App.',
+    error: "Open inside Santa's Snow Vault Telegram Mini App.",
   };
 }
 
@@ -242,6 +248,8 @@ async function startServer() {
       '/api/miniapp/claim-daily',
       '/api/shake-tree',
       '/api/miniapp/withdraw',
+      '/api/miniapp/redeem-code',
+      '/api/miniapp/leaderboard',
     ],
     (req, res) => {
       applyCorsHeaders(req, res);
@@ -270,7 +278,7 @@ async function startServer() {
         verified: false,
         status: 'invalid_init_data',
         reason: auth.reason || 'missing_init_data',
-        error: auth.error || 'Open inside Loot Factory Telegram Mini App.',
+        error: auth.error || "Open inside Santa's Snow Vault Telegram Mini App.",
       });
       return;
     }
@@ -316,7 +324,7 @@ async function startServer() {
         verified: false,
         status: 'invalid_init_data',
         reason: auth.reason || 'missing_init_data',
-        error: auth.error || 'Open inside Loot Factory Telegram Mini App.',
+        error: auth.error || "Open inside Santa's Snow Vault Telegram Mini App.",
       });
       return;
     }
@@ -464,7 +472,7 @@ async function startServer() {
         ok: false,
         status: 'invalid_init_data',
         reason: auth.reason || 'missing_init_data',
-        error: auth.error || 'Open inside Santa\'s Gift Tree Telegram Mini App.',
+        error: auth.error || "Open inside Santa's Snow Vault Telegram Mini App.",
       });
       return;
     }
@@ -478,11 +486,13 @@ async function startServer() {
 
     res.json({
       ok: true,
-      brand_name: "Santa's Gift Tree",
+      brand_name: "Santa's Snow Vault",
+      season_epoch: simSeasonEpoch,
       season_active: true,
       maintenance: false,
       owner_exempt: isOwner,
-      bot_username: 'SantasGiftTreeBot',
+      bot_username: 'SantasSnowVaultBot',
+      daily_gift_channel_url: 'https://t.me/smartmoneyboost2',
       user: {
         user_id: userId,
         first_name: 'Friend',
@@ -510,8 +520,17 @@ async function startServer() {
         daily_bonus_shakes: 1,
         refer_shakes: 1,
         min_withdraw: 20,
-        signup_bonus: 5,
+        signup_bonus: 0,
         strict_device_mode: true,
+        leaderboard_end_at: simLeaderboardEndAt,
+        lb_prize_1: 30,
+        lb_prize_2: 20,
+        lb_prize_3: 10,
+      },
+      leaderboard: {
+        ends_at: simLeaderboardEndAt,
+        prizes: [30, 20, 10],
+        entries: [],
       },
       daily_ready: dailyCooldownSeconds === 0,
       daily_cooldown_seconds: dailyCooldownSeconds,
@@ -661,6 +680,76 @@ async function startServer() {
     });
   });
 
+  app.post('/api/miniapp/redeem-code', (req, res) => {
+    applyCorsHeaders(req, res);
+    const { initData, uid, user_id, code } = req.body as {
+      initData?: string;
+      uid?: number | string;
+      user_id?: number | string;
+      code?: string;
+    };
+    const auth = resolveAuthenticatedUid(typeof initData === 'string' ? initData.trim() : '', user_id ?? uid);
+    if (!auth.ok || !auth.uid) {
+      res.status(auth.statusCode || 403).json({ ok: false, reason: auth.reason, error: auth.error });
+      return;
+    }
+    const cleanCode = String(code || '').trim().toUpperCase();
+    const row = simGiftCodes.get(cleanCode);
+    if (!row || !row.is_active) {
+      res.status(400).json({ ok: false, reason: 'gift_rejected', error: 'Invalid or inactive gift code.' });
+      return;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (row.expires_at > 0 && row.expires_at <= nowSec) {
+      res.status(400).json({ ok: false, reason: 'gift_rejected', error: 'This gift code has expired.' });
+      return;
+    }
+    if (row.used_count >= row.max_uses) {
+      res.status(400).json({ ok: false, reason: 'gift_rejected', error: 'All claims for this code are used.' });
+      return;
+    }
+    const claimKey = `${cleanCode}:${auth.uid}`;
+    if (simGiftCodeClaims.has(claimKey)) {
+      res.status(400).json({ ok: false, reason: 'gift_rejected', error: 'You already redeemed this gift code.' });
+      return;
+    }
+    simGiftCodeClaims.add(claimKey);
+    row.used_count += 1;
+    const user = getOrCreateSimUser(auth.uid);
+    user.balance = Math.round((user.balance + row.amount) * 100) / 100;
+    user.total_earned = Math.round((user.total_earned + row.amount) * 100) / 100;
+    res.json({
+      ok: true,
+      code: cleanCode,
+      amount: row.amount,
+      balance: user.balance,
+      total_earned: user.total_earned,
+      message: `Gift code ${cleanCode} unlocked! +₹${row.amount.toFixed(2)} added to your vault.`,
+    });
+  });
+
+  app.post('/api/miniapp/leaderboard', (req, res) => {
+    applyCorsHeaders(req, res);
+    const { initData, uid, user_id } = req.body as {
+      initData?: string;
+      uid?: number | string;
+      user_id?: number | string;
+    };
+    const auth = resolveAuthenticatedUid(typeof initData === 'string' ? initData.trim() : '', user_id ?? uid);
+    if (!auth.ok || !auth.uid) {
+      res.status(auth.statusCode || 403).json({ ok: false, reason: auth.reason, error: auth.error });
+      return;
+    }
+    const user = getOrCreateSimUser(auth.uid);
+    res.json({
+      ok: true,
+      ends_at: simLeaderboardEndAt,
+      prizes: [30, 20, 10],
+      entries: [],
+      my_referrals: user.referral_count,
+    });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -676,7 +765,7 @@ async function startServer() {
   }
 
   app.listen(port, '0.0.0.0', () => {
-    console.log(`Loot Factory verification server running on http://0.0.0.0:${port}`);
+    console.log(`Santa's Snow Vault verification server running on http://0.0.0.0:${port}`);
   });
 }
 

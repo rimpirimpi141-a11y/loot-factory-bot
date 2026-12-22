@@ -1,4 +1,4 @@
--- Loot Factory Cloudflare D1 Schema (`loot_factory_db`)
+-- Santa's Snow Vault Cloudflare D1 Schema (`loot_factory_db`)
 -- Database ID: 523f7bbb-efb0-4de9-888b-9574d68bd468
 -- Binding: DB
 -- Safe & non-destructive: uses CREATE TABLE IF NOT EXISTS and INSERT OR IGNORE.
@@ -80,11 +80,22 @@ CREATE TABLE IF NOT EXISTS gift_codes (
   amount REAL NOT NULL,
   max_uses INTEGER NOT NULL DEFAULT 1,
   used_count INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL DEFAULT 0, -- 0 = never expires
   is_active INTEGER NOT NULL DEFAULT 1,
   created_by INTEGER,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
+CREATE TABLE IF NOT EXISTS gift_code_claims (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL,
+  user_id INTEGER NOT NULL,
+  amount REAL NOT NULL,
+  claimed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  UNIQUE(code, user_id)
+);
+
+-- Legacy compatibility table kept safely if referenced by older data
 CREATE TABLE IF NOT EXISTS gift_claims (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   code TEXT NOT NULL,
@@ -118,13 +129,15 @@ CREATE TABLE IF NOT EXISTS shake_logs (
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
--- Helpful non-destructive indexes for broadcast cursor, clusters, shakes, and queues
+-- Helpful non-destructive indexes for broadcast cursor, clusters, shakes, leaderboard, and queues
 CREATE INDEX IF NOT EXISTS idx_users_banned_id ON users (is_banned, user_id);
 CREATE INDEX IF NOT EXISTS idx_users_device_hash ON users (device_hash);
+CREATE INDEX IF NOT EXISTS idx_users_referrals ON users (referral_count DESC, updated_at ASC);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_status_id ON withdrawals (status, id);
 CREATE INDEX IF NOT EXISTS idx_devices_cluster ON devices (account_count, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, id);
 CREATE INDEX IF NOT EXISTS idx_shake_logs_user_id ON shake_logs (user_id, id);
+CREATE INDEX IF NOT EXISTS idx_gift_code_claims_user ON gift_code_claims (code, user_id);
 
 -- Safe seed defaults (INSERT OR IGNORE never overwrites live production config)
 INSERT OR IGNORE INTO settings (key, value) VALUES
@@ -138,7 +151,14 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
   ('daily_bonus_shakes', '1'),
   ('refer_shakes', '1'),
   ('tree_season_active', '1'),
-  ('bot_brand_name', 'Santa''s Gift Tree'),
+  ('bot_brand_name', 'Santa''s Snow Vault'),
+  ('season_epoch', '1'),
+  ('leaderboard_end_at', '0'),
+  ('lb_prize_1', '30'),
+  ('lb_prize_2', '20'),
+  ('lb_prize_3', '10'),
+  ('lb_last_paid_epoch', '0'),
+  ('daily_gift_channel_url', 'https://t.me/smartmoneyboost2'),
   ('maintenance', '0'),
   ('verify_required', '1'),
   ('strict_device_mode', '1'),

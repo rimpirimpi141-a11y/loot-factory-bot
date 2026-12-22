@@ -23,12 +23,12 @@ database_id = "523f7bbb-efb0-4de9-888b-9574d68bd468"
 # ONLY runtime secret required:
 #   npx wrangler secret put BOT_TOKEN
 [vars]
-BOT_NAME = "Loot Factory"
+BOT_NAME = "Santa's Snow Vault"
 OWNER_ID = "8838351233"
 LOGS_GROUP_ID = "-5448192668"
 VERIFY_APP_URL = "https://loot-factory.ai.studio/"
 FORCE_CHANNELS = ""
 
-# Dead-man's-switch cron trigger to resume interrupted broadcast_jobs cursors
+# 1-minute cron trigger to resume interrupted broadcast_jobs cursors smoothly
 [triggers]
-crons = ["*/2 * * * *"]
+crons = ["* * * * *"]

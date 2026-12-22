@@ -8,6 +8,7 @@ import {
   GiftCodeRow,
   LOCKED_LOGS_GROUP_ID,
   LOCKED_OWNER_ID,
+  LeaderboardEntry,
   ShakeLogRow,
   UserRow,
   WithdrawalRow,
@@ -180,9 +181,18 @@ async function runSchemaBootstrap(
       amount REAL NOT NULL,
       max_uses INTEGER NOT NULL DEFAULT 1,
       used_count INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL DEFAULT 0,
       is_active INTEGER NOT NULL DEFAULT 1,
       created_by INTEGER,
       created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
+    `CREATE TABLE IF NOT EXISTS gift_code_claims (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      amount REAL NOT NULL,
+      claimed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      UNIQUE(code, user_id)
     )`,
     `CREATE TABLE IF NOT EXISTS gift_claims (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -315,6 +325,7 @@ async function runSchemaBootstrap(
   const giftColumnSpecs: Array<[string, string]> = [
     ['max_uses', 'INTEGER DEFAULT 1'],
     ['used_count', 'INTEGER DEFAULT 0'],
+    ['expires_at', 'INTEGER DEFAULT 0'],
     ['is_active', 'INTEGER DEFAULT 1'],
     ['created_by', 'INTEGER'],
     ['created_at', 'INTEGER'],
@@ -389,9 +400,9 @@ async function runSchemaBootstrap(
     await db
       .prepare(
         `INSERT OR IGNORE INTO settings (key, value) VALUES
-         ('welcome_bonus', '5'),
-         ('signup_bonus', '5'),
-         ('refer_bonus', '5'),
+         ('welcome_bonus', '0'),
+         ('signup_bonus', '0'),
+         ('refer_bonus', '0'),
          ('min_withdraw', '20'),
          ('daily_bonus', '1'),
          ('min_shake_reward', '3'),
@@ -399,7 +410,14 @@ async function runSchemaBootstrap(
          ('daily_bonus_shakes', '1'),
          ('refer_shakes', '1'),
          ('tree_season_active', '1'),
-         ('bot_brand_name', 'Santa''s Gift Tree'),
+         ('bot_brand_name', 'Santa''s Snow Vault'),
+         ('season_epoch', '1'),
+         ('leaderboard_end_at', '0'),
+         ('lb_prize_1', '30'),
+         ('lb_prize_2', '20'),
+         ('lb_prize_3', '10'),
+         ('lb_last_paid_epoch', '0'),
+         ('daily_gift_channel_url', 'https://t.me/smartmoneyboost2'),
          ('maintenance', '0'),
          ('verify_required', '1'),
          ('strict_device_mode', '1'),
@@ -424,10 +442,12 @@ async function runSchemaBootstrap(
   const indexStatements = [
     'CREATE INDEX IF NOT EXISTS idx_users_banned_id ON users (is_banned, user_id)',
     'CREATE INDEX IF NOT EXISTS idx_users_device_hash ON users (device_hash)',
+    'CREATE INDEX IF NOT EXISTS idx_users_referrals ON users (referral_count DESC, updated_at ASC)',
     'CREATE INDEX IF NOT EXISTS idx_withdrawals_status_id ON withdrawals (status, id)',
     'CREATE INDEX IF NOT EXISTS idx_devices_cluster ON devices (account_count, last_seen_at)',
     'CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, id)',
     'CREATE INDEX IF NOT EXISTS idx_shake_logs_user_id ON shake_logs (user_id, id)',
+    'CREATE INDEX IF NOT EXISTS idx_gift_code_claims_user ON gift_code_claims (code, user_id)',
   ];
   for (const idx of indexStatements) {
     try {
@@ -537,6 +557,7 @@ function normalizeGiftCodeRow(raw: Record<string, unknown>): GiftCodeRow {
     amount: Number(raw.amount ?? 0) || 0,
     max_uses: maxUses,
     used_count: usedCount,
+    expires_at: Math.max(0, Math.trunc(Number(raw.expires_at ?? 0) || 0)),
     is_active: Number(raw.is_active ?? 1) ? 1 : 0,
     created_by: raw.created_by != null ? Number(raw.created_by) : null,
     created_at: Number(raw.created_at ?? nowSec) || nowSec,
@@ -565,7 +586,14 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
     daily_bonus_shakes: 1,
     refer_shakes: 1,
     tree_season_active: true,
-    bot_brand_name: "Santa's Gift Tree",
+    bot_brand_name: "Santa's Snow Vault",
+    season_epoch: 1,
+    leaderboard_end_at: 0,
+    lb_prize_1: 30,
+    lb_prize_2: 20,
+    lb_prize_3: 10,
+    lb_last_paid_epoch: 0,
+    daily_gift_channel_url: 'https://t.me/smartmoneyboost2',
     maintenance: false,
     verify_required: true,
     strict_device_mode: true,
@@ -607,6 +635,13 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
       const rawReferShakes = Math.trunc(Number(map.get('refer_shakes') ?? defaults.refer_shakes));
       const referShakes = Math.max(0, Number.isFinite(rawReferShakes) ? rawReferShakes : 1);
       const brandName = (map.get('bot_brand_name') || defaults.bot_brand_name).trim() || defaults.bot_brand_name;
+      const seasonEpoch = Math.max(1, Math.trunc(Number(map.get('season_epoch') ?? 1) || 1));
+      const lbEndAt = Math.max(0, Math.trunc(Number(map.get('leaderboard_end_at') ?? 0) || 0));
+      const lbPrize1 = Math.max(0, Number(map.get('lb_prize_1') ?? defaults.lb_prize_1) || 0);
+      const lbPrize2 = Math.max(0, Number(map.get('lb_prize_2') ?? defaults.lb_prize_2) || 0);
+      const lbPrize3 = Math.max(0, Number(map.get('lb_prize_3') ?? defaults.lb_prize_3) || 0);
+      const lbLastPaid = Math.max(0, Math.trunc(Number(map.get('lb_last_paid_epoch') ?? 0) || 0));
+      const dailyGiftChannel = (map.get('daily_gift_channel_url') || defaults.daily_gift_channel_url).trim();
 
       return {
         welcome_bonus: bonusVal,
@@ -620,6 +655,13 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
         refer_shakes: referShakes,
         tree_season_active: (map.get('tree_season_active') ?? '1') !== '0',
         bot_brand_name: brandName,
+        season_epoch: seasonEpoch,
+        leaderboard_end_at: lbEndAt,
+        lb_prize_1: lbPrize1,
+        lb_prize_2: lbPrize2,
+        lb_prize_3: lbPrize3,
+        lb_last_paid_epoch: lbLastPaid,
+        daily_gift_channel_url: dailyGiftChannel.startsWith('https://') ? dailyGiftChannel : defaults.daily_gift_channel_url,
         maintenance: (map.get('maintenance') ?? '0') === '1',
         verify_required: (map.get('verify_required') ?? '1') !== '0',
         strict_device_mode: (map.get('strict_device_mode') ?? '1') !== '0',
@@ -655,6 +697,13 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
       refer_shakes: referShakes,
       tree_season_active: Number(row.tree_season_active ?? 1) !== 0,
       bot_brand_name: String(row.bot_brand_name || defaults.bot_brand_name).trim(),
+      season_epoch: Math.max(1, Math.trunc(Number(row.season_epoch ?? 1) || 1)),
+      leaderboard_end_at: Math.max(0, Math.trunc(Number(row.leaderboard_end_at ?? 0) || 0)),
+      lb_prize_1: Math.max(0, Number(row.lb_prize_1 ?? defaults.lb_prize_1) || 0),
+      lb_prize_2: Math.max(0, Number(row.lb_prize_2 ?? defaults.lb_prize_2) || 0),
+      lb_prize_3: Math.max(0, Number(row.lb_prize_3 ?? defaults.lb_prize_3) || 0),
+      lb_last_paid_epoch: Math.max(0, Math.trunc(Number(row.lb_last_paid_epoch ?? 0) || 0)),
+      daily_gift_channel_url: String(row.daily_gift_channel_url || defaults.daily_gift_channel_url).trim(),
       maintenance: Number(row.maintenance ?? 0) === 1,
       verify_required: Number(row.verify_required ?? 1) !== 0,
       strict_device_mode: Number(row.strict_device_mode ?? 1) !== 0,
@@ -749,6 +798,13 @@ export async function updateSetting(
     'refer_shakes',
     'tree_season_active',
     'bot_brand_name',
+    'season_epoch',
+    'leaderboard_end_at',
+    'lb_prize_1',
+    'lb_prize_2',
+    'lb_prize_3',
+    'lb_last_paid_epoch',
+    'daily_gift_channel_url',
     'maintenance',
     'verify_required',
     'strict_device_mode',
@@ -1743,10 +1799,10 @@ export async function redeemGiftCode(
   db: D1Database,
   userId: number,
   rawCode: string
-): Promise<{ ok: boolean; amount?: number; error?: string }> {
+): Promise<{ ok: boolean; amount?: number; balance?: number; error?: string }> {
   await ensureSchema(db);
-  const code = rawCode.trim().toUpperCase();
-  if (!code) return { ok: false, error: 'Invalid gift code format.' };
+  const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9_\-]/g, '');
+  if (!code) return { ok: false, error: 'Please enter a valid gift code.' };
 
   const rawGift = await db
     .prepare('SELECT * FROM gift_codes WHERE code = ? AND COALESCE(is_active, 1) = 1')
@@ -1755,41 +1811,65 @@ export async function redeemGiftCode(
 
   if (!rawGift) return { ok: false, error: 'Gift code invalid or disabled.' };
   const gift = normalizeGiftCodeRow(rawGift);
+  const nowSec = Math.floor(Date.now() / 1000);
 
-  if (gift.used_count >= gift.max_uses) {
-    return { ok: false, error: 'Gift code usage limit reached.' };
+  if (gift.expires_at > 0 && nowSec >= gift.expires_at) {
+    return { ok: false, error: 'This gift code has expired.' };
   }
 
-  const already = await db
-    .prepare('SELECT id FROM gift_claims WHERE code = ? AND user_id = ?')
+  if (gift.used_count >= gift.max_uses) {
+    return { ok: false, error: 'This gift code has reached its claim limit.' };
+  }
+
+  // Check both gift_code_claims and legacy gift_claims to prevent duplicate redemptions
+  const alreadyNew = await db
+    .prepare('SELECT id FROM gift_code_claims WHERE code = ? AND user_id = ?')
     .bind(code, userId)
     .first<{ id: number }>();
+  if (alreadyNew) return { ok: false, error: 'You already redeemed this gift code.' };
 
-  if (already) return { ok: false, error: 'You already claimed this gift code.' };
+  const alreadyLegacy = await db
+    .prepare('SELECT id FROM gift_claims WHERE code = ? AND user_id = ?')
+    .bind(code, userId)
+    .first<{ id: number }>()
+    .catch(() => null);
+  if (alreadyLegacy) return { ok: false, error: 'You already redeemed this gift code.' };
 
+  // 1. Atomic claim lock FIRST (UNIQUE(code, user_id) prevents concurrent double-claims)
+  const lockClaim = await db
+    .prepare(
+      `INSERT OR IGNORE INTO gift_code_claims (code, user_id, amount, claimed_at)
+       VALUES (?, ?, ?, unixepoch())`
+    )
+    .bind(code, userId, gift.amount)
+    .run();
+
+  if ((lockClaim.meta?.changes ?? 0) !== 1) {
+    return { ok: false, error: 'You already redeemed this gift code.' };
+  }
+
+  // 2. Conditional usage bump (guards against max_uses / expiry race conditions)
   const bumpUse = await db
     .prepare(
       `UPDATE gift_codes
        SET used_count = COALESCE(used_count, 0) + 1
        WHERE code = ?
          AND COALESCE(is_active, 1) = 1
-         AND COALESCE(used_count, 0) < COALESCE(NULLIF(max_uses, 0), 1)`
+         AND COALESCE(used_count, 0) < COALESCE(NULLIF(max_uses, 0), 1)
+         AND (COALESCE(expires_at, 0) = 0 OR expires_at > unixepoch())`
     )
     .bind(code)
     .run();
 
   if ((bumpUse.meta?.changes ?? 0) !== 1) {
-    return { ok: false, error: 'Gift code just ran out of claims.' };
+    await db
+      .prepare('DELETE FROM gift_code_claims WHERE code = ? AND user_id = ?')
+      .bind(code, userId)
+      .run();
+    return { ok: false, error: 'Gift code just expired or ran out of claims.' };
   }
 
-  await db
-    .prepare(
-      `INSERT OR IGNORE INTO gift_claims (code, user_id, amount, claimed_at)
-       VALUES (?, ?, ?, unixepoch())`
-    )
-    .bind(code, userId, gift.amount)
-    .run();
-
+  // 3. Instant atomic wallet credit
   await db
     .prepare(
       `UPDATE users
@@ -1801,7 +1881,12 @@ export async function redeemGiftCode(
     .bind(gift.amount, gift.amount, userId)
     .run();
 
-  return { ok: true, amount: gift.amount };
+  const updatedUser = await getUser(db, userId);
+  return {
+    ok: true,
+    amount: gift.amount,
+    balance: updatedUser?.balance ?? gift.amount,
+  };
 }
 
 export async function getActiveBroadcastJob(
@@ -2036,4 +2121,106 @@ export async function getRecentWithdrawals(
     .bind(userId, limit)
     .all<WithdrawalRow>();
   return rows.results || [];
+}
+
+/**
+ * Fetches live Top N inviters (excluding OWNER_ID and banned accounts)
+ * paired with configured prize amounts from `settings`.
+ */
+export async function getTopReferrers(
+  db: D1Database,
+  env: Env,
+  limit = 3
+): Promise<LeaderboardEntry[]> {
+  await ensureSchema(db);
+  const ownerId = getOwnerId(env);
+  const settings = await getSettings(db, env);
+  const prizes = [settings.lb_prize_1, settings.lb_prize_2, settings.lb_prize_3];
+
+  const rows = await db
+    .prepare(
+      `SELECT user_id, first_name, username, COALESCE(referral_count, 0) AS referral_count
+       FROM users
+       WHERE COALESCE(is_banned, 0) = 0
+         AND user_id != ?
+         AND COALESCE(referral_count, 0) > 0
+       ORDER BY referral_count DESC, updated_at ASC
+       LIMIT ?`
+    )
+    .bind(ownerId, limit)
+    .all<{
+      user_id: number;
+      first_name: string | null;
+      username: string | null;
+      referral_count: number;
+    }>();
+
+  return (rows.results || []).map((r, idx) => ({
+    rank: idx + 1,
+    user_id: Number(r.user_id),
+    first_name: (r.first_name || 'Holiday Player').trim(),
+    username: r.username || null,
+    referral_count: Number(r.referral_count || 0),
+    prize: Number(prizes[idx] ?? 0),
+  }));
+}
+
+/**
+ * Atomically pays out the configured Top 3 Leaderboard prizes to `users.balance`
+ * and prevents double-payout for the same `leaderboard_end_at` round via `lb_last_paid_epoch`.
+ */
+export async function payoutLeaderboardPrizes(
+  db: D1Database,
+  env: Env
+): Promise<{
+  ok: boolean;
+  error?: string;
+  paidRoundEpoch?: number;
+  winners?: LeaderboardEntry[];
+}> {
+  await ensureSchema(db);
+  const settings = await getSettings(db, env);
+  const roundKey = settings.leaderboard_end_at > 0
+    ? settings.leaderboard_end_at
+    : Math.floor(Date.now() / 1000);
+
+  if (settings.leaderboard_end_at > 0 && settings.lb_last_paid_epoch === settings.leaderboard_end_at) {
+    return {
+      ok: false,
+      error: 'Prizes for this leaderboard round have already been paid out! Set a new timer first.',
+    };
+  }
+
+  const winners = (await getTopReferrers(db, env, 3)).filter((w) => w.prize > 0);
+  if (winners.length === 0) {
+    return {
+      ok: false,
+      error: 'No eligible inviters found with referrals > 0.',
+    };
+  }
+
+  const stmts: D1PreparedStatement[] = winners.map((w) =>
+    db
+      .prepare(
+        `UPDATE users
+         SET balance = COALESCE(balance, 0) + ?,
+             total_earned = COALESCE(total_earned, 0) + ?,
+             updated_at = unixepoch()
+         WHERE user_id = ?`
+      )
+      .bind(w.prize, w.prize, w.user_id)
+  );
+
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at)
+         VALUES ('lb_last_paid_epoch', ?, unixepoch())
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()`
+      )
+      .bind(String(roundKey))
+  );
+
+  await db.batch(stmts);
+  return { ok: true, paidRoundEpoch: roundKey, winners };
 }

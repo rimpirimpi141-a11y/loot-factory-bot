@@ -8,8 +8,10 @@ import {
   getRecentShakeLogs,
   getRecentWithdrawals,
   getSettings,
+  getTopReferrers,
   getUser,
   isUserDeviceVerificationValid,
+  redeemGiftCode,
   shakeChristmasTree,
   tryCreditVerificationRewards,
 } from '../db';
@@ -59,7 +61,7 @@ async function ensureMemberAndSync(env: Env, userId: number) {
 
 /**
  * POST /api/miniapp/state
- * Authenticated bootstrap endpoint for the Santa's Gift Tree Mini App.
+ * Authenticated bootstrap endpoint for the Santa's Snow Vault Mini App.
  * Performs live initData HMAC-SHA256 auth, Force Channel sync, Device Shield check,
  * and returns economy settings, shake history, and synced withdrawal records.
  */
@@ -133,19 +135,22 @@ export async function handlePostMiniAppState(
     const dailyCooldownSeconds = Math.max(0, cooldown - elapsed);
     const dailyReady = dailyCooldownSeconds === 0;
 
-    const [botUsername, recentShakes, recentWithdrawals] = await Promise.all([
+    const [botUsername, recentShakes, recentWithdrawals, leaderboardEntries] = await Promise.all([
       getBotUsername(env.BOT_TOKEN),
       getRecentShakeLogs(env.DB, userId, 15),
       getRecentWithdrawals(env.DB, userId, 15),
+      getTopReferrers(env.DB, env, 3),
     ]);
 
     return jsonWithCors(request, {
       ok: true,
       brand_name: settings.bot_brand_name,
+      season_epoch: settings.season_epoch,
       season_active: settings.tree_season_active,
       maintenance: settings.maintenance,
       owner_exempt: isOwner,
       bot_username: botUsername,
+      daily_gift_channel_url: settings.daily_gift_channel_url || 'https://t.me/smartmoneyboost2',
       user: {
         user_id: freshUser.user_id,
         first_name: freshUser.first_name || 'Friend',
@@ -175,6 +180,15 @@ export async function handlePostMiniAppState(
         min_withdraw: settings.min_withdraw,
         signup_bonus: settings.signup_bonus,
         strict_device_mode: settings.strict_device_mode,
+        leaderboard_end_at: settings.leaderboard_end_at,
+        lb_prize_1: settings.lb_prize_1,
+        lb_prize_2: settings.lb_prize_2,
+        lb_prize_3: settings.lb_prize_3,
+      },
+      leaderboard: {
+        ends_at: settings.leaderboard_end_at,
+        prizes: [settings.lb_prize_1, settings.lb_prize_2, settings.lb_prize_3],
+        entries: leaderboardEntries,
       },
       daily_ready: dailyReady,
       daily_cooldown_seconds: dailyCooldownSeconds,
@@ -538,6 +552,152 @@ export async function handlePostMiniAppWithdraw(
     return jsonWithCors(
       request,
       { ok: false, reason: 'server_error', error: err instanceof Error ? err.message : 'Withdrawal failed.' },
+      500
+    );
+  }
+}
+
+/**
+ * POST /api/miniapp/redeem-code
+ * Atomic gift code redemption from the Mini App (shares exact D1 table & rules with bot).
+ */
+export async function handlePostMiniAppRedeemCode(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  try {
+    const body = (await request.json()) as {
+      initData?: string;
+      uid?: number | string;
+      user_id?: number | string;
+      code?: string;
+    };
+
+    const auth = await resolveMiniAppUserId(
+      env,
+      body.initData || '',
+      body.user_id ?? body.uid
+    );
+    if (!auth.ok) {
+      return jsonWithCors(
+        request,
+        { ok: false, reason: auth.reason, error: auth.error },
+        auth.statusCode
+      );
+    }
+
+    const userId = auth.userId;
+    const ownerId = getOwnerId(env);
+    const isOwner = userId === ownerId;
+    const settings = await getSettings(env.DB, env);
+
+    if (!isOwner && (!settings.tree_season_active || settings.maintenance)) {
+      return jsonWithCors(
+        request,
+        { ok: false, reason: 'season_paused', error: 'The Snow Vault is paused for restocking.' },
+        403
+      );
+    }
+
+    const channelSync = await ensureMemberAndSync(env, userId);
+    if (!isOwner && !channelSync.allJoined) {
+      return jsonWithCors(
+        request,
+        { ok: false, reason: 'channel_required', error: 'Join all required Force Channels first!' },
+        403
+      );
+    }
+
+    const user = await getUser(env.DB, userId);
+    if (!user || (!isOwner && !isUserDeviceVerificationValid(user, settings, ownerId))) {
+      return jsonWithCors(
+        request,
+        { ok: false, reason: 'device_required', error: 'Complete Device Shield verification first!' },
+        403
+      );
+    }
+
+    const rawCode = String(body.code || '').trim().toUpperCase();
+    const res = await redeemGiftCode(env.DB, userId, rawCode);
+    if (!res.ok) {
+      return jsonWithCors(
+        request,
+        { ok: false, reason: 'gift_rejected', error: res.error || 'Gift code rejected.' },
+        400
+      );
+    }
+
+    await sendPublicLog(
+      env.DB,
+      env,
+      `🎟️ <b>Gift Code Redeemed (Mini App)</b>\n<blockquote>🆔 <b>UID:</b> <code>${userId}</code>\n🏷️ <b>Code:</b> <code>${escapeHtml(rawCode)}</code>\n💰 <b>Amount:</b> +₹${Number(res.amount).toFixed(2)}</blockquote>`
+    );
+
+    const updated = await getUser(env.DB, userId);
+    return jsonWithCors(request, {
+      ok: true,
+      code: rawCode,
+      amount: Number(res.amount ?? 0),
+      balance: Number(updated?.balance ?? res.balance ?? user.balance),
+      total_earned: Number(updated?.total_earned ?? user.total_earned),
+      message: `Gift code ${rawCode} unlocked! +₹${Number(res.amount).toFixed(2)} added to your vault.`,
+    });
+  } catch (err) {
+    console.error('[miniapp-redeem] error', err instanceof Error ? err.message : String(err));
+    return jsonWithCors(
+      request,
+      { ok: false, reason: 'server_error', error: err instanceof Error ? err.message : 'Redemption failed.' },
+      500
+    );
+  }
+}
+
+/**
+ * POST /api/miniapp/leaderboard
+ * Returns live Top 3 inviters, prize pool, and countdown end timestamp.
+ */
+export async function handlePostMiniAppLeaderboard(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  try {
+    const body = (await request.json()) as {
+      initData?: string;
+      uid?: number | string;
+      user_id?: number | string;
+    };
+
+    const auth = await resolveMiniAppUserId(
+      env,
+      body.initData || '',
+      body.user_id ?? body.uid
+    );
+    if (!auth.ok) {
+      return jsonWithCors(
+        request,
+        { ok: false, reason: auth.reason, error: auth.error },
+        auth.statusCode
+      );
+    }
+
+    const [settings, entries, user] = await Promise.all([
+      getSettings(env.DB, env),
+      getTopReferrers(env.DB, env, 3),
+      getUser(env.DB, auth.userId),
+    ]);
+
+    return jsonWithCors(request, {
+      ok: true,
+      ends_at: settings.leaderboard_end_at,
+      prizes: [settings.lb_prize_1, settings.lb_prize_2, settings.lb_prize_3],
+      entries,
+      my_referrals: Number(user?.referral_count ?? 0),
+    });
+  } catch (err) {
+    console.error('[miniapp-leaderboard] error', err instanceof Error ? err.message : String(err));
+    return jsonWithCors(
+      request,
+      { ok: false, reason: 'server_error', error: 'Unable to load leaderboard.' },
       500
     );
   }

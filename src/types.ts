@@ -81,13 +81,31 @@ export interface WithdrawalClient {
   updated_at: number;
 }
 
+export interface LeaderboardEntryClient {
+  rank: number;
+  user_id: number;
+  first_name: string;
+  username: string | null;
+  referral_count: number;
+  prize: number;
+}
+
+export interface MiniAppLeaderboard {
+  ends_at: number;
+  prizes: [number, number, number];
+  entries: LeaderboardEntryClient[];
+  my_referrals?: number;
+}
+
 export interface MiniAppState {
   ok: boolean;
   brand_name: string;
+  season_epoch: number;
   season_active: boolean;
   maintenance: boolean;
   owner_exempt: boolean;
   bot_username: string;
+  daily_gift_channel_url: string;
   user: {
     user_id: number;
     first_name: string;
@@ -117,7 +135,12 @@ export interface MiniAppState {
     min_withdraw: number;
     signup_bonus: number;
     strict_device_mode: boolean;
+    leaderboard_end_at: number;
+    lb_prize_1: number;
+    lb_prize_2: number;
+    lb_prize_3: number;
   };
+  leaderboard: MiniAppLeaderboard;
   daily_ready: boolean;
   daily_cooldown_seconds: number;
   recent_shakes: ShakeLogClient[];
