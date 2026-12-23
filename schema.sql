@@ -58,10 +58,24 @@ CREATE TABLE IF NOT EXISTS admins (
 
 CREATE TABLE IF NOT EXISTS force_channels (
   channel_id TEXT PRIMARY KEY,
+  chat_id TEXT,
+  username TEXT,
   title TEXT,
   invite_link TEXT,
+  status TEXT DEFAULT 'unknown', -- ok | missing_bot_admin | needs_chat_id | error | unknown
+  last_error TEXT,
+  checked_at INTEGER NOT NULL DEFAULT 0,
   is_active INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS channel_join_records (
+  channel_key TEXT NOT NULL,
+  user_id INTEGER NOT NULL,
+  status TEXT NOT NULL, -- joined | approved | pending | left | kicked
+  source TEXT NOT NULL, -- chat_member | chat_join_request | getChatMember
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (channel_key, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS withdrawals (
@@ -151,6 +165,7 @@ CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, 
 CREATE INDEX IF NOT EXISTS idx_shake_logs_user_id ON shake_logs (user_id, id);
 CREATE INDEX IF NOT EXISTS idx_gift_code_claims_user ON gift_code_claims (code, user_id);
 CREATE INDEX IF NOT EXISTS idx_referral_penalties_referrer ON referral_penalties (referrer_user_id, id);
+CREATE INDEX IF NOT EXISTS idx_channel_join_records_user ON channel_join_records (user_id, status);
 
 -- Safe seed defaults (INSERT OR IGNORE never overwrites live production config)
 INSERT OR IGNORE INTO settings (key, value) VALUES

@@ -1,10 +1,12 @@
 import {
   approveWithdrawal,
+  deleteForceChannelByRef,
   ensureSchema,
   exportResetBackupSummary,
   forceReverifyAllNonOwners,
   getActiveBroadcastJob,
   getActiveForceChannels,
+  getAllForceChannels,
   getActiveGiftCodesSafe,
   getDefaultLogsGroupId,
   getLatestBroadcastJob,
@@ -20,14 +22,18 @@ import {
   payoutLeaderboardPrizes,
   rejectWithdrawalAndRefund,
   setPendingAction,
+  updateForceChannelHealth,
   updateSetting,
+  upsertForceChannelNormalized,
 } from '../db';
 import {
   answerCallbackQuery,
   deleteMessage,
   editMessageText,
   escapeHtml,
+  inspectForceChannelHealth,
   maskUpi,
+  parseForceChannelInput,
   sendMessage,
   sendPublicLog,
 } from '../telegram';
@@ -92,7 +98,8 @@ export async function handleAdminTextInput(
 ): Promise<boolean> {
   const from = msg.from;
   const text = (msg.text || '').trim();
-  if (!from || !text) return false;
+  const forwardedChat = msg.forward_origin?.chat || msg.forward_from_chat;
+  if (!from || (!text && !forwardedChat)) return false;
 
   const adminUser = await getUser(env.DB, from.id);
   const action = adminUser?.pending_action;
@@ -212,29 +219,181 @@ export async function handleAdminTextInput(
     return true;
   }
 
-  // 6. Add Force-Join Channel (format: "@channel | https://t.me/channel" or "@channel")
+  // 6. Add Force-Join Channel (universal: -100..., @username, https://t.me/..., https://t.me/+..., or forwarded post)
   if (action === 'adm:add_channel') {
-    const parts = text.split('|').map((s) => s.trim());
-    const channelId = parts[0];
-    const inviteLink =
-      parts[1] ||
-      (channelId.startsWith('@') ? `https://t.me/${channelId.slice(1)}` : '');
-    if (!channelId) {
-      await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Invalid channel ID.');
+    const fwdChatId = forwardedChat?.id ? String(forwardedChat.id) : null;
+    const rawCandidate =
+      text ||
+      (fwdChatId
+        ? `${fwdChatId}${forwardedChat?.username ? ` | @${forwardedChat.username}` : ''}`
+        : '');
+    const parsed = parseForceChannelInput(rawCandidate);
+    if (!parsed.ok) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `⚠️ <b>Invalid Channel Format</b>\n\n${escapeHtml(parsed.error)}\n\n` +
+          `Examples:\n` +
+          `• <code>@mychannel</code>\n` +
+          `• <code>https://t.me/mychannel</code>\n` +
+          `• <code>-1001234567890</code>\n` +
+          `• <code>-1001234567890 | https://t.me/+AbCdEf</code>\n` +
+          `• <code>https://t.me/+AbCdEf</code> <i>(bot will ask for -100... chat_id next)</i>`
+      );
       return true;
     }
-    await env.DB.prepare(
-      `INSERT INTO force_channels (channel_id, title, invite_link, is_active, created_at)
-       VALUES (?, ?, ?, 1, unixepoch())
-       ON CONFLICT(channel_id) DO UPDATE SET invite_link = excluded.invite_link, is_active = 1`
-    )
-      .bind(channelId, channelId, inviteLink || null)
-      .run();
+
+    // Private invite link entered WITHOUT numeric chat_id -> save as needs_chat_id and prompt immediately
+    if (parsed.isPrivateInviteOnly && !fwdChatId) {
+      await upsertForceChannelNormalized(env.DB, {
+        channel_id: parsed.canonicalKey,
+        chat_id: null,
+        username: null,
+        title: 'Private Channel',
+        invite_link: parsed.inviteLink,
+        status: 'needs_chat_id',
+        last_error: 'Private invite link needs numeric -100... chat_id to verify membership.',
+      });
+      await setPendingAction(
+        env.DB,
+        from.id,
+        `adm:add_channel_chat_id:${parsed.canonicalKey}`
+      );
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `⚠️ <b>Private Invite Link Saved — Needs Chat ID</b>\n\n` +
+          `<blockquote>🔗 <b>Invite:</b> <code>${escapeHtml(parsed.inviteLink)}</code>\n🩺 <b>Status:</b> Needs Chat ID</blockquote>\n\n` +
+          `To make verification 100% strict (unbypassable), reply with the channel's numeric <b><code>-100...</code></b> chat ID — <i>or simply forward any post from that channel!</i>\n\n` +
+          `<i>Type <code>skip</code> to leave pending (will auto-link on join request or can be added later).</i>`
+      );
+      return true;
+    }
+
+    const effectiveChatId = parsed.chatId || fwdChatId;
+    const tempRow: ForceChannelRow = {
+      channel_id: effectiveChatId || (parsed.username ? `@${parsed.username}` : parsed.canonicalKey),
+      chat_id: effectiveChatId,
+      username: parsed.username || forwardedChat?.username || null,
+      title: forwardedChat?.title || (parsed.username ? `@${parsed.username}` : parsed.canonicalKey),
+      invite_link: parsed.inviteLink,
+      is_active: 1,
+    };
+
+    const health = await inspectForceChannelHealth(env.BOT_TOKEN, tempRow);
+    const finalChannelId = health.chatId || tempRow.channel_id;
+    const finalTitle = health.title || tempRow.title;
+    const finalInvite = parsed.inviteLink || health.inviteLink;
+
+    await upsertForceChannelNormalized(env.DB, {
+      channel_id: finalChannelId,
+      chat_id: health.chatId || effectiveChatId,
+      username: health.username || tempRow.username,
+      title: finalTitle,
+      invite_link: finalInvite,
+      status: health.status,
+      last_error: health.healthy ? null : health.reason,
+    });
+
+    const badge =
+      health.status === 'ok'
+        ? '✅ OK (Bot is Admin)'
+        : health.status === 'missing_bot_admin'
+          ? '⚠️ Missing Bot Admin'
+          : health.status === 'needs_chat_id'
+            ? '❌ Needs Chat ID'
+            : '❌ Error';
 
     await sendMessage(
       env.BOT_TOKEN,
       msg.chat.id,
-      `✅ Force-Join Channel added: <code>${escapeHtml(channelId)}</code>`,
+      `📢 <b>Force-Join Channel Saved</b>\n\n` +
+        `<blockquote>` +
+        `🏷️ <b>Title:</b> ${escapeHtml(finalTitle)}\n` +
+        `🆔 <b>Chat ID:</b> <code>${escapeHtml(health.chatId || effectiveChatId || 'unknown')}</code>\n` +
+        `👤 <b>Username:</b> ${health.username ? `@${escapeHtml(health.username)}` : '<i>Private</i>'}\n` +
+        `🔗 <b>Join URL:</b> ${finalInvite ? `<code>${escapeHtml(finalInvite)}</code>` : '<i>None</i>'}\n` +
+        `🩺 <b>Health:</b> <b>${badge}</b>\n` +
+        `💬 <b>Detail:</b> ${escapeHtml(health.reason)}` +
+        `</blockquote>`,
+      { reply_markup: buildAdminMainInlineKeyboard() }
+    );
+    return true;
+  }
+
+  // 6a. Second step for private invite-only channel: attach numeric -100... chat_id (or forwarded post)
+  if (action.startsWith('adm:add_channel_chat_id:')) {
+    const pendingKey = action.slice('adm:add_channel_chat_id:'.length).trim();
+    if (text.toLowerCase() === 'skip') {
+      await setPendingAction(env.DB, from.id, null);
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `⏸ Kept <code>${escapeHtml(pendingKey)}</code> as <b>Needs Chat ID</b>. Verification will fail closed until a numeric chat ID is linked.`,
+        { reply_markup: buildAdminMainInlineKeyboard() }
+      );
+      return true;
+    }
+
+    const fwdChatId = forwardedChat?.id ? String(forwardedChat.id) : null;
+    const numericId = fwdChatId || (/^-\d{5,}$/.test(text) ? text : null);
+    if (!numericId) {
+      await setPendingAction(env.DB, from.id, action);
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        '⚠️ Send a valid numeric chat ID like <code>-1001234567890</code>, forward any post from the channel, or type <code>skip</code>.'
+      );
+      return true;
+    }
+
+    const existing = await env.DB.prepare(
+      'SELECT * FROM force_channels WHERE channel_id = ?'
+    )
+      .bind(pendingKey)
+      .first<ForceChannelRow>();
+
+    const tempRow: ForceChannelRow = {
+      channel_id: numericId,
+      chat_id: numericId,
+      username: forwardedChat?.username || existing?.username || null,
+      title: forwardedChat?.title || existing?.title || 'Private Channel',
+      invite_link: existing?.invite_link || pendingKey,
+      is_active: 1,
+    };
+
+    const health = await inspectForceChannelHealth(env.BOT_TOKEN, tempRow);
+    const finalChannelId = health.chatId || numericId;
+
+    await upsertForceChannelNormalized(env.DB, {
+      channel_id: finalChannelId,
+      replace_channel_id: pendingKey,
+      chat_id: health.chatId || numericId,
+      username: health.username || tempRow.username,
+      title: health.title || tempRow.title,
+      invite_link: existing?.invite_link || health.inviteLink || pendingKey,
+      status: health.status,
+      last_error: health.healthy ? null : health.reason,
+    });
+
+    const badge =
+      health.status === 'ok'
+        ? '✅ OK (Bot is Admin)'
+        : health.status === 'missing_bot_admin'
+          ? '⚠️ Missing Bot Admin'
+          : '❌ Error';
+
+    await sendMessage(
+      env.BOT_TOKEN,
+      msg.chat.id,
+      `🔗 <b>Private Channel Linked!</b>\n\n` +
+        `<blockquote>` +
+        `🏷️ <b>Title:</b> ${escapeHtml(health.title || tempRow.title)}\n` +
+        `🆔 <b>Chat ID:</b> <code>${escapeHtml(finalChannelId)}</code>\n` +
+        `🔗 <b>Invite:</b> <code>${escapeHtml(existing?.invite_link || pendingKey)}</code>\n` +
+        `🩺 <b>Health:</b> <b>${badge}</b>\n` +
+        `💬 <b>Detail:</b> ${escapeHtml(health.reason)}` +
+        `</blockquote>`,
       { reply_markup: buildAdminMainInlineKeyboard() }
     );
     return true;
@@ -242,13 +401,13 @@ export async function handleAdminTextInput(
 
   // 6b. Remove Force-Join Channel
   if (action === 'adm:rem_channel') {
-    await env.DB.prepare('DELETE FROM force_channels WHERE channel_id = ?')
-      .bind(text)
-      .run();
+    const deleted = await deleteForceChannelByRef(env.DB, text);
     await sendMessage(
       env.BOT_TOKEN,
       msg.chat.id,
-      `🗑️ Removed channel: <code>${escapeHtml(text)}</code>`,
+      deleted > 0
+        ? `🗑️ Removed channel: <code>${escapeHtml(text)}</code>`
+        : `⚠️ No matching channel found for <code>${escapeHtml(text)}</code>`,
       { reply_markup: buildAdminMainInlineKeyboard() }
     );
     return true;
@@ -1095,33 +1254,87 @@ export async function handleAdminCallback(
     return true;
   }
 
-  // 6. Force Join Set
-  if (data === 'adm:channels' || data === 'adm:ch_toggle_strict') {
+  // 6. Force Join Set (Health Badges + Live Test Button)
+  if (data === 'adm:channels' || data === 'adm:ch_toggle_strict' || data === 'adm:ch_test') {
     if (data === 'adm:ch_toggle_strict') {
       const current = await getSettings(env.DB, env);
       await updateSetting(env.DB, 'strict_force_join', !current.strict_force_join);
       await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Toggled Strict Check');
+    } else if (data === 'adm:ch_test') {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Testing all Force Channels...');
     } else {
       await answerCallbackQuery(env.BOT_TOKEN, cb.id);
     }
 
     const settings = await getSettings(env.DB, env);
-    const list = await env.DB.prepare('SELECT * FROM force_channels ORDER BY created_at ASC').all<ForceChannelRow>();
-    const chLines = (list.results || [])
-      .map((c) => `• <code>${escapeHtml(c.channel_id)}</code>`)
+    let list = await getAllForceChannels(env.DB, env);
+
+    let testSummary = '';
+    if (data === 'adm:ch_test') {
+      if (list.length === 0) {
+        testSummary = '\n\n<i>ℹ️ No channels configured to test.</i>';
+      } else {
+        const results: string[] = [];
+        for (const ch of list) {
+          const health = await inspectForceChannelHealth(env.BOT_TOKEN, ch);
+          await updateForceChannelHealth(env.DB, ch.channel_id, {
+            chat_id: health.chatId,
+            username: health.username,
+            title: health.title,
+            invite_link: health.inviteLink,
+            status: health.status,
+            last_error: health.healthy ? null : health.reason,
+          });
+          const icon =
+            health.status === 'ok'
+              ? '✅ OK'
+              : health.status === 'missing_bot_admin'
+                ? '⚠️ Missing Bot Admin'
+                : health.status === 'needs_chat_id'
+                  ? '❌ Needs Chat ID'
+                  : '❌ Error';
+          results.push(
+            `${icon} — <b>${escapeHtml(health.title || ch.channel_id)}</b>\n  <code>${escapeHtml(health.chatId || ch.channel_id)}</code>\n  <i>${escapeHtml(health.reason)}</i>`
+          );
+        }
+        testSummary = `\n\n🧪 <b>Live Test Report:</b>\n<blockquote>${results.join('\n\n')}</blockquote>`;
+        list = await getAllForceChannels(env.DB, env);
+      }
+    }
+
+    const chLines = list
+      .map((c) => {
+        const st = String(c.status || 'unknown');
+        const badge =
+          st === 'ok'
+            ? '✅ OK'
+            : st === 'missing_bot_admin'
+              ? '⚠️ Missing Bot Admin'
+              : st === 'needs_chat_id'
+                ? '❌ Needs Chat ID'
+                : st === 'error'
+                  ? '❌ Error'
+                  : '⏳ Untested';
+        const ref = c.chat_id || (c.username ? `@${c.username}` : c.channel_id);
+        return `• ${badge} | <b>${escapeHtml(c.title || ref)}</b>\n  ID: <code>${escapeHtml(ref)}</code>${c.invite_link ? `\n  Link: <code>${escapeHtml(c.invite_link)}</code>` : ''}`;
+      })
       .join('\n');
 
     await renderScreen(
       env,
       chatId,
       msgId,
-      `📢 <b>𝐅𝐨𝐫𝐜𝐞 𝐉𝐨𝐢𝐧 𝐒𝐞𝐭</b>\n\n` +
-        `🔒 <b>Strict Withdrawal Check:</b> ${settings.strict_force_join ? 'ON' : 'OFF'}\n\n` +
-        `<blockquote>${chLines || 'No channels configured in D1.'}</blockquote>`,
+      `📢 <b>Force Join Set</b>\n\n` +
+        `🔒 <b>Strict Verification:</b> ${settings.strict_force_join ? 'ON' : 'OFF'}\n\n` +
+        `<blockquote>${chLines || 'No channels configured in D1.'}</blockquote>` +
+        testSummary,
       [
         [
           { text: '➕ Add Channel', callback_data: 'adm:ch_add', style: 'success' },
           { text: '➖ Remove Channel', callback_data: 'adm:ch_rem', style: 'danger' },
+        ],
+        [
+          { text: '🧪 Test Force Channels', callback_data: 'adm:ch_test', style: 'primary' },
         ],
         [
           {
@@ -1142,7 +1355,13 @@ export async function handleAdminCallback(
     await sendMessage(
       env.BOT_TOKEN,
       chatId,
-      '📢 Reply with channel (`@username` or `-100123456 | https://t.me/+invite`):'
+      `📢 <b>Add Force-Join Channel</b>\n\n` +
+        `Send ANY format below (or forward a post from the channel):\n` +
+        `• <code>@username</code>\n` +
+        `• <code>https://t.me/channelname</code>\n` +
+        `• <code>-1001234567890</code>\n` +
+        `• <code>-1001234567890 | https://t.me/+invitehash</code>\n` +
+        `• <code>https://t.me/+invitehash</code> <i>(asks for -100... chat ID next)</i>`
     );
     return true;
   }
@@ -1150,7 +1369,11 @@ export async function handleAdminCallback(
   if (data === 'adm:ch_rem') {
     await answerCallbackQuery(env.BOT_TOKEN, cb.id);
     await setPendingAction(env.DB, userId, 'adm:rem_channel');
-    await sendMessage(env.BOT_TOKEN, chatId, '➖ Reply with exact channel ID to remove:');
+    await sendMessage(
+      env.BOT_TOKEN,
+      chatId,
+      '➖ Reply with channel ID (<code>-100...</code>), <code>@username</code>, or invite link to remove:'
+    );
     return true;
   }
 

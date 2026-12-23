@@ -62,14 +62,16 @@ export function resolveVerifyUrl(env: Env, origin: string, userId: number): stri
 
 export async function syncChannelVerification(
   env: Env,
-  user: UserRow
+  user: UserRow,
+  context = 'bot'
 ): Promise<{
   allJoined: boolean;
+  hasSystemError: boolean;
   missingCount: number;
   channels: Awaited<ReturnType<typeof getActiveForceChannels>>;
 }> {
   const channels = await getActiveForceChannels(env.DB, env);
-  const check = await checkChannelMembership(env.BOT_TOKEN, channels, user.user_id);
+  const check = await checkChannelMembership(env.BOT_TOKEN, channels, user.user_id, env.DB);
 
   const newVal = check.allJoined ? 1 : 0;
   if (newVal !== user.channel_verified) {
@@ -80,8 +82,28 @@ export async function syncChannelVerification(
       .run();
   }
 
+  if (check.hasSystemError) {
+    const errLines = check.diagnostics
+      .filter((d) => d.isConfigOrApiError)
+      .map(
+        (d) =>
+          `• <code>${escapeHtml(d.channel_id)}</code>: ${escapeHtml(d.reason.slice(0, 120))}`
+      )
+      .join('\n');
+    await sendPublicLog(
+      env.DB,
+      env,
+      `⚠️ <b>Force Channel Check Error (${escapeHtml(context)})</b>\n` +
+        `<blockquote>` +
+        `🆔 <b>UID:</b> <code>${user.user_id}</code>\n` +
+        `${errLines}` +
+        `</blockquote>`
+    );
+  }
+
   return {
     allJoined: check.allJoined,
+    hasSystemError: check.hasSystemError,
     missingCount: check.missing.length,
     channels,
   };
@@ -194,7 +216,8 @@ export async function handleStartCommand(
 
   const settings = await getSettings(env.DB, env);
   const ownerId = getOwnerId(env);
-  const sync = await syncChannelVerification(env, user);
+  const isOwner = user.user_id === ownerId;
+  const sync = await syncChannelVerification(env, user, 'bot/start');
   const devCheck = await syncAndCheckDeviceVerification(env, user.user_id, settings);
   const rewards = await tryCreditVerificationRewards(env.DB, env, user.user_id);
   const finalUser = (await getUser(env.DB, user.user_id)) || devCheck.user;
@@ -243,7 +266,7 @@ export async function handleStartCommand(
   );
 
   const verifyUrl = resolveVerifyUrl(env, origin, finalUser.user_id);
-  if (finalUser.channel_verified !== 1 || finalUser.device_verified !== 1) {
+  if (!isOwner && (!sync.allJoined || !devCheck.deviceValid)) {
     await sendMessage(
       env.BOT_TOKEN,
       msg.chat.id,
@@ -314,12 +337,26 @@ export async function handleUserTextAction(
       await sendMessage(env.BOT_TOKEN, msg.chat.id, '❌ <i>Gift code claim cancelled.</i>');
       return true;
     }
+    const ownerId = getOwnerId(env);
+    const isOwner = user.user_id === ownerId;
+    const syncGift = await syncChannelVerification(env, user, 'bot/redeem-code');
     const devCheckGift = await syncAndCheckDeviceVerification(env, user.user_id, settings);
-    if (user.user_id !== getOwnerId(env) && (devCheckGift.user.channel_verified !== 1 || !devCheckGift.deviceValid)) {
+    if (!isOwner && (!syncGift.allJoined || !devCheckGift.deviceValid)) {
+      const verifyUrl = resolveVerifyUrl(env, origin, user.user_id);
       await sendMessage(
         env.BOT_TOKEN,
         msg.chat.id,
-        '🔒 Please join all required channels and verify your device with Device Shield before redeeming gift codes.'
+        syncGift.allJoined
+          ? '🔒 Please verify your device with Device Shield before redeeming gift codes.'
+          : '🔒 <b>Join Required Channels First!</b>\n\n<i>Join every required channel below, tap Verify Channel Join, and redeem your code.</i>',
+        {
+          reply_markup: buildVerifyGateInlineKeyboard(
+            syncGift.channels,
+            verifyUrl,
+            syncGift.allJoined,
+            devCheckGift.deviceValid
+          ),
+        }
       );
       return true;
     }
@@ -392,25 +429,45 @@ export async function handleUserTextAction(
       await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Pehle apna UPI ID save karo.');
       return true;
     }
+    const ownerId = getOwnerId(env);
+    const isOwner = user.user_id === ownerId;
+    const sync = await syncChannelVerification(env, user, 'bot/withdraw');
     const devCheckWd = await syncAndCheckDeviceVerification(env, user.user_id, settings);
-    if (devCheckWd.user.channel_verified !== 1 || !devCheckWd.deviceValid) {
+    const verifyUrl = resolveVerifyUrl(env, origin, user.user_id);
+
+    if (!isOwner && !sync.allJoined) {
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `📢 <b>Force-Join Check Failed!</b>\n\n` +
+          `<i>Join all required channels below to unlock withdrawals.</i>`,
+        {
+          reply_markup: buildVerifyGateInlineKeyboard(
+            sync.channels,
+            verifyUrl,
+            false,
+            devCheckWd.deviceValid
+          ),
+        }
+      );
+      return true;
+    }
+
+    if (!isOwner && !devCheckWd.deviceValid) {
       await sendMessage(
         env.BOT_TOKEN,
         msg.chat.id,
         devCheckWd.reverifyRequired
           ? '🔄 Security update: Withdrawal ke liye Device Shield dobara verify karna zaroori hai.'
-          : '🔒 Withdrawal ke liye Channel + Device Verification complete hona zaroori hai.'
-      );
-      return true;
-    }
-
-    const sync = await syncChannelVerification(env, user);
-    if (!sync.allJoined) {
-      await sendMessage(
-        env.BOT_TOKEN,
-        msg.chat.id,
-        `📢 <b>𝐅𝐨𝐫𝐜𝐞-𝐉𝐨𝐢𝐧 𝐑𝐞-𝐜𝐡𝐞𝐜𝐤 𝐅𝐚𝐢𝐥𝐞𝐝!</b>\n\n` +
-          `<i>Aapne ek required channel leave kar diya hai. Pehle wapas join karein, phir withdrawal request dalein.</i>`
+          : '🔒 Withdrawal ke liye Channel + Device Verification complete hona zaroori hai.',
+        {
+          reply_markup: buildVerifyGateInlineKeyboard(
+            sync.channels,
+            verifyUrl,
+            sync.allJoined,
+            false
+          ),
+        }
       );
       return true;
     }
@@ -509,13 +566,15 @@ export async function handleUserTextAction(
     case '🎄 Shake Tree':
     case 'Bonus / Shake Tree':
     case 'Bonus': {
-      const syncBonus = await syncChannelVerification(env, user);
+      const ownerId = getOwnerId(env);
+      const isOwner = user.user_id === ownerId;
+      const syncBonus = await syncChannelVerification(env, user, 'bot/shake-tree');
       const devCheckBonus = await syncAndCheckDeviceVerification(env, user.user_id, settings);
       const freshBonusUser = devCheckBonus.user;
       const verifyUrl = resolveVerifyUrl(env, origin, freshBonusUser.user_id);
 
       if (!settings.tree_season_active || settings.maintenance) {
-        if (user.user_id !== getOwnerId(env)) {
+        if (!isOwner) {
           await sendMessage(
             env.BOT_TOKEN,
             msg.chat.id,
@@ -525,7 +584,7 @@ export async function handleUserTextAction(
         }
       }
 
-      if (!syncBonus.allJoined || !devCheckBonus.deviceValid) {
+      if (!isOwner && (!syncBonus.allJoined || !devCheckBonus.deviceValid)) {
         await sendMessage(
           env.BOT_TOKEN,
           msg.chat.id,
@@ -676,7 +735,7 @@ export async function handleUserTextAction(
     }
 
     case 'Verify': {
-      const sync = await syncChannelVerification(env, user);
+      const sync = await syncChannelVerification(env, user, 'bot/verify');
       const devCheckVerify = await syncAndCheckDeviceVerification(env, user.user_id, settings);
       const rewards = await tryCreditVerificationRewards(env.DB, env, user.user_id);
       const finalUser = (await getUser(env.DB, user.user_id)) || devCheckVerify.user;
@@ -737,7 +796,7 @@ export async function handleUserCallback(
 
   if (data === 'user:check_channels' || data === 'user:refresh_status') {
     const settings = await getSettings(env.DB, env);
-    const sync = await syncChannelVerification(env, user);
+    const sync = await syncChannelVerification(env, user, 'bot/check-channels');
     const devCheckRefresh = await syncAndCheckDeviceVerification(env, userId, settings);
     const rewards = await tryCreditVerificationRewards(env.DB, env, userId);
     const updated = (await getUser(env.DB, userId)) || devCheckRefresh.user;

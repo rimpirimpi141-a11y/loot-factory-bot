@@ -63,7 +63,7 @@ export function resetSchemaCache(): void {
 
 async function getTableColumns(
   db: D1Database,
-  table: 'users' | 'gift_codes' | 'settings'
+  table: 'users' | 'gift_codes' | 'settings' | 'force_channels'
 ): Promise<Set<string>> {
   try {
     const info = await db
@@ -77,7 +77,7 @@ async function getTableColumns(
 
 async function safeAddColumn(
   db: D1Database,
-  table: 'users' | 'gift_codes' | 'settings',
+  table: 'users' | 'gift_codes' | 'settings' | 'force_channels',
   existingCols: Set<string>,
   columnName: string,
   sqlTypeAndDefault: string,
@@ -161,10 +161,23 @@ async function runSchemaBootstrap(
     )`,
     `CREATE TABLE IF NOT EXISTS force_channels (
       channel_id TEXT PRIMARY KEY,
+      chat_id TEXT,
+      username TEXT,
       title TEXT,
       invite_link TEXT,
+      status TEXT DEFAULT 'unknown',
+      last_error TEXT,
+      checked_at INTEGER NOT NULL DEFAULT 0,
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
+    `CREATE TABLE IF NOT EXISTS channel_join_records (
+      channel_key TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      source TEXT NOT NULL,
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      PRIMARY KEY (channel_key, user_id)
     )`,
     `CREATE TABLE IF NOT EXISTS withdrawals (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -462,6 +475,35 @@ async function runSchemaBootstrap(
     .bind(ownerId, ownerId)
     .run();
 
+  // 5b. Inspect `force_channels` columns via PRAGMA table_info & heal missing normalization columns
+  const fcCols = await getTableColumns(db, 'force_channels');
+  const fcColumnSpecs: Array<[string, string]> = [
+    ['chat_id', 'TEXT'],
+    ['username', 'TEXT'],
+    ['status', "TEXT DEFAULT 'unknown'"],
+    ['last_error', 'TEXT'],
+    ['checked_at', 'INTEGER DEFAULT 0'],
+  ];
+  for (const [col, spec] of fcColumnSpecs) {
+    await safeAddColumn(db, 'force_channels', fcCols, col, spec, addedColumns);
+  }
+  await db
+    .prepare(
+      `UPDATE force_channels
+       SET chat_id = channel_id
+       WHERE (chat_id IS NULL OR chat_id = '')
+         AND channel_id GLOB '-*'`
+    )
+    .run();
+  await db
+    .prepare(
+      `UPDATE force_channels
+       SET username = SUBSTR(channel_id, 2)
+       WHERE (username IS NULL OR username = '')
+         AND channel_id LIKE '@%'`
+    )
+    .run();
+
   // 6. Helpful non-destructive indexes (safe if already present)
   const indexStatements = [
     'CREATE INDEX IF NOT EXISTS idx_users_banned_id ON users (is_banned, user_id)',
@@ -473,6 +515,7 @@ async function runSchemaBootstrap(
     'CREATE INDEX IF NOT EXISTS idx_shake_logs_user_id ON shake_logs (user_id, id)',
     'CREATE INDEX IF NOT EXISTS idx_gift_code_claims_user ON gift_code_claims (code, user_id)',
     'CREATE INDEX IF NOT EXISTS idx_referral_penalties_referrer ON referral_penalties (referrer_user_id, id)',
+    'CREATE INDEX IF NOT EXISTS idx_channel_join_records_user ON channel_join_records (user_id, status)',
   ];
   for (const idx of indexStatements) {
     try {
@@ -1153,6 +1196,23 @@ export async function setPendingAction(
     .run();
 }
 
+export async function getAllForceChannels(
+  db: D1Database,
+  env: Env
+): Promise<ForceChannelRow[]> {
+  await ensureSchema(db, {
+    logsGroupId: getDefaultLogsGroupId(env),
+    ownerId: getOwnerId(env),
+  });
+  const rows = await db
+    .prepare(
+      `SELECT * FROM force_channels
+       ORDER BY COALESCE(created_at, 0) ASC`
+    )
+    .all<ForceChannelRow>();
+  return rows.results || [];
+}
+
 export async function getActiveForceChannels(
   db: D1Database,
   env: Env
@@ -1177,12 +1237,216 @@ export async function getActiveForceChannels(
     .map((s) => s.trim())
     .filter(Boolean);
 
-  return fallback.map((ch) => ({
-    channel_id: ch,
-    title: ch.startsWith('@') ? ch : 'Official Channel',
-    invite_link: ch.startsWith('@') ? `https://t.me/${ch.slice(1)}` : null,
-    is_active: 1,
-  }));
+  return fallback.map((ch) => {
+    const isNumeric = /^-\d+$/.test(ch);
+    const isUser = /^@[A-Za-z0-9_]{4,}$/.test(ch);
+    const pubMatch = ch.match(/^(?:https?:\/\/)?(?:t\.me|telegram\.me)\/([A-Za-z0-9_]{4,})(?:[/?#].*)?$/i);
+    const privMatch = ch.match(/^(?:https?:\/\/)?(?:t\.me|telegram\.me)\/(?:\+|joinchat\/)([A-Za-z0-9_-]+)/i);
+    if (pubMatch && pubMatch[1].toLowerCase() !== 'joinchat') {
+      const uname = pubMatch[1];
+      return {
+        channel_id: `@${uname}`,
+        chat_id: null,
+        username: uname,
+        title: `@${uname}`,
+        invite_link: `https://t.me/${uname}`,
+        status: 'unknown',
+        is_active: 1,
+      };
+    }
+    if (privMatch) {
+      const normInvite = ch.startsWith('http') ? ch : `https://${ch}`;
+      return {
+        channel_id: normInvite,
+        chat_id: null,
+        username: null,
+        title: 'Private Channel',
+        invite_link: normInvite,
+        status: 'needs_chat_id',
+        is_active: 1,
+      };
+    }
+    return {
+      channel_id: ch,
+      chat_id: isNumeric ? ch : null,
+      username: isUser ? ch.slice(1) : null,
+      title: isUser ? ch : 'Official Channel',
+      invite_link: isUser ? `https://t.me/${ch.slice(1)}` : null,
+      status: 'unknown',
+      is_active: 1,
+    };
+  });
+}
+
+export async function upsertForceChannelNormalized(
+  db: D1Database,
+  input: {
+    channel_id: string;
+    chat_id?: string | null;
+    username?: string | null;
+    title?: string | null;
+    invite_link?: string | null;
+    status?: string;
+    last_error?: string | null;
+    checked_at?: number;
+    replace_channel_id?: string | null;
+  }
+): Promise<void> {
+  const checkedAt = input.checked_at ?? Math.floor(Date.now() / 1000);
+  if (input.replace_channel_id && input.replace_channel_id !== input.channel_id) {
+    await db
+      .prepare('DELETE FROM force_channels WHERE channel_id = ?')
+      .bind(input.replace_channel_id)
+      .run();
+  }
+  await db
+    .prepare(
+      `INSERT INTO force_channels (
+         channel_id, chat_id, username, title, invite_link, status, last_error, checked_at, is_active, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, unixepoch())
+       ON CONFLICT(channel_id) DO UPDATE SET
+         chat_id = COALESCE(NULLIF(excluded.chat_id, ''), force_channels.chat_id),
+         username = COALESCE(NULLIF(excluded.username, ''), force_channels.username),
+         title = COALESCE(NULLIF(excluded.title, ''), force_channels.title),
+         invite_link = COALESCE(NULLIF(excluded.invite_link, ''), force_channels.invite_link),
+         status = excluded.status,
+         last_error = excluded.last_error,
+         checked_at = excluded.checked_at,
+         is_active = 1`
+    )
+    .bind(
+      input.channel_id,
+      input.chat_id ?? null,
+      input.username ?? null,
+      input.title ?? input.channel_id,
+      input.invite_link ?? null,
+      input.status ?? 'unknown',
+      input.last_error ?? null,
+      checkedAt
+    )
+    .run();
+}
+
+export async function updateForceChannelHealth(
+  db: D1Database,
+  channelId: string,
+  patch: {
+    chat_id?: string | null;
+    username?: string | null;
+    title?: string | null;
+    invite_link?: string | null;
+    status: string;
+    last_error?: string | null;
+  }
+): Promise<void> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  await db
+    .prepare(
+      `UPDATE force_channels
+       SET chat_id = COALESCE(NULLIF(?, ''), chat_id),
+           username = COALESCE(NULLIF(?, ''), username),
+           title = COALESCE(NULLIF(?, ''), title),
+           invite_link = COALESCE(NULLIF(?, ''), invite_link),
+           status = ?,
+           last_error = ?,
+           checked_at = ?
+       WHERE channel_id = ?`
+    )
+    .bind(
+      patch.chat_id ?? null,
+      patch.username ?? null,
+      patch.title ?? null,
+      patch.invite_link ?? null,
+      patch.status,
+      patch.last_error ?? null,
+      nowSec,
+      channelId
+    )
+    .run();
+}
+
+export async function deleteForceChannelByRef(
+  db: D1Database,
+  ref: string
+): Promise<number> {
+  const cleaned = ref.trim();
+  const withoutAt = cleaned.startsWith('@') ? cleaned.slice(1) : cleaned;
+  const res = await db
+    .prepare(
+      `DELETE FROM force_channels
+       WHERE LOWER(channel_id) = LOWER(?)
+          OR LOWER(COALESCE(chat_id, '')) = LOWER(?)
+          OR LOWER(COALESCE(username, '')) = LOWER(?)
+          OR LOWER(COALESCE(invite_link, '')) = LOWER(?)`
+    )
+    .bind(cleaned, cleaned, withoutAt, cleaned)
+    .run();
+  return Number(res.meta?.changes ?? 0);
+}
+
+export async function recordChannelJoinEvent(
+  db: D1Database,
+  channelKeys: Array<string | null | undefined>,
+  userId: number,
+  status: 'joined' | 'approved' | 'pending' | 'left' | 'kicked',
+  source: 'chat_member' | 'chat_join_request' | 'getChatMember'
+): Promise<void> {
+  const uid = normalizeUserId(userId);
+  if (!uid) return;
+  const uniqKeys = Array.from(
+    new Set(
+      channelKeys
+        .map((k) => String(k || '').trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+  for (const key of uniqKeys) {
+    await db
+      .prepare(
+        `INSERT INTO channel_join_records (channel_key, user_id, status, source, updated_at)
+         VALUES (?, ?, ?, ?, unixepoch())
+         ON CONFLICT(channel_key, user_id) DO UPDATE SET
+           status = excluded.status,
+           source = excluded.source,
+           updated_at = unixepoch()`
+      )
+      .bind(key, uid, status, source)
+      .run();
+  }
+}
+
+export async function hasRecordedChannelJoin(
+  db: D1Database,
+  channelKeys: Array<string | null | undefined>,
+  userId: number
+): Promise<{ matched: boolean; status?: string; source?: string }> {
+  const uid = normalizeUserId(userId);
+  if (!uid) return { matched: false };
+  const uniqKeys = Array.from(
+    new Set(
+      channelKeys
+        .map((k) => String(k || '').trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+  if (uniqKeys.length === 0) return { matched: false };
+
+  const placeholders = uniqKeys.map(() => '?').join(', ');
+  const row = await db
+    .prepare(
+      `SELECT status, source
+       FROM channel_join_records
+       WHERE user_id = ?
+         AND channel_key IN (${placeholders})
+       ORDER BY updated_at DESC
+       LIMIT 1`
+    )
+    .bind(uid, ...uniqKeys)
+    .first<{ status: string; source: string }>();
+
+  if (!row) return { matched: false };
+  const ok = row.status === 'joined' || row.status === 'approved';
+  return { matched: ok, status: row.status, source: row.source };
 }
 
 /**

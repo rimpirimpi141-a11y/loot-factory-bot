@@ -312,7 +312,10 @@ export function App() {
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        reason?: string;
         error?: string;
+        force_channels?: MiniAppState['force_channels'];
+        missing_channels_count?: number;
         reward_amount?: number;
         shakes_balance?: number;
         total_shakes_used?: number;
@@ -322,6 +325,20 @@ export function App() {
       };
 
       if (!res.ok || !data.ok) {
+        if (data.reason === 'channel_required') {
+          setAppState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  user: { ...prev.user, channel_verified: false, raw_channel_verified: false },
+                  force_channels: data.force_channels || prev.force_channels,
+                  missing_channels_count: Number(
+                    data.missing_channels_count ?? prev.missing_channels_count
+                  ),
+                }
+              : prev
+          );
+        }
         showToast('err', data.error || 'Could not open gift box.');
         triggerHaptic(hapticsEnabled, 'error');
         return { ok: false };
@@ -363,11 +380,28 @@ export function App() {
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        reason?: string;
+        force_channels?: MiniAppState['force_channels'];
+        missing_channels_count?: number;
         added_shakes?: number;
         shakes_balance?: number;
         error?: string;
       };
       if (!res.ok || !data.ok) {
+        if (data.reason === 'channel_required') {
+          setAppState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  user: { ...prev.user, channel_verified: false, raw_channel_verified: false },
+                  force_channels: data.force_channels || prev.force_channels,
+                  missing_channels_count: Number(
+                    data.missing_channels_count ?? prev.missing_channels_count
+                  ),
+                }
+              : prev
+          );
+        }
         showToast('err', data.error || 'Daily bonus already claimed.');
         return;
       }
@@ -412,6 +446,9 @@ export function App() {
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        reason?: string;
+        force_channels?: MiniAppState['force_channels'];
+        missing_channels_count?: number;
         amount?: number;
         balance?: number;
         total_earned?: number;
@@ -419,6 +456,20 @@ export function App() {
         error?: string;
       };
       if (!res.ok || !data.ok) {
+        if (data.reason === 'channel_required') {
+          setAppState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  user: { ...prev.user, channel_verified: false, raw_channel_verified: false },
+                  force_channels: data.force_channels || prev.force_channels,
+                  missing_channels_count: Number(
+                    data.missing_channels_count ?? prev.missing_channels_count
+                  ),
+                }
+              : prev
+          );
+        }
         showToast('err', data.error || 'Gift code rejected.');
         triggerHaptic(hapticsEnabled, 'error');
         return;
@@ -504,6 +555,9 @@ export function App() {
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        reason?: string;
+        force_channels?: MiniAppState['force_channels'];
+        missing_channels_count?: number;
         balance?: number;
         upi_id?: string;
         recent_withdrawals?: MiniAppState['recent_withdrawals'];
@@ -511,6 +565,20 @@ export function App() {
         error?: string;
       };
       if (!res.ok || !data.ok) {
+        if (data.reason === 'channel_required') {
+          setAppState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  user: { ...prev.user, channel_verified: false, raw_channel_verified: false },
+                  force_channels: data.force_channels || prev.force_channels,
+                  missing_channels_count: Number(
+                    data.missing_channels_count ?? prev.missing_channels_count
+                  ),
+                }
+              : prev
+          );
+        }
         showToast('err', data.error || 'Withdrawal failed.');
         triggerHaptic(hapticsEnabled, 'error');
         return;
@@ -672,38 +740,48 @@ export function App() {
             </p>
           </div>
           <div className="space-y-2.5 mb-5">
-            {appState.force_channels.map((ch) => (
-              <div
-                key={ch.channel_id}
-                className="flex items-center justify-between gap-3 rounded-2xl bg-white border border-[var(--wt-border)] px-3.5 py-3"
-              >
-                <div className="min-w-0">
-                  <div className="font-semibold text-sm text-[var(--wt-ink)] truncate">{ch.title}</div>
-                  <div className="text-xs text-[var(--wt-ink-muted)]">
-                    {ch.joined ? 'Joined' : 'Required'}
-                  </div>
-                </div>
-                {ch.joined ? (
-                  <span
-                    className="inline-flex items-center gap-1 text-xs font-bold shrink-0"
-                    style={{ color: 'var(--wt-secondary)' }}
-                  >
-                    <Check className="w-4 h-4" />
-                    Done
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => openExternalTelegram(ch.invite_link)}
-                    style={{ backgroundColor: 'var(--wt-secondary)' }}
-                    className="min-h-[38px] px-3.5 rounded-xl text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
-                  >
-                    <span>Join</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </button>
-                )}
+            {appState.force_channels.length === 0 ? (
+              <div className="rounded-2xl bg-white border border-[var(--wt-border)] px-3.5 py-3 text-center text-xs text-[var(--wt-ink-muted)]">
+                Verification is temporarily unavailable. Please tap Check Membership to retry.
               </div>
-            ))}
+            ) : (
+              appState.force_channels.map((ch) => (
+                <div
+                  key={ch.channel_id}
+                  className="flex items-center justify-between gap-3 rounded-2xl bg-white border border-[var(--wt-border)] px-3.5 py-3"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold text-sm text-[var(--wt-ink)] truncate">{ch.title}</div>
+                    <div className="text-xs text-[var(--wt-ink-muted)]">
+                      {ch.joined ? 'Joined' : ch.reason || 'Required'}
+                    </div>
+                  </div>
+                  {ch.joined ? (
+                    <span
+                      className="inline-flex items-center gap-1 text-xs font-bold shrink-0"
+                      style={{ color: 'var(--wt-secondary)' }}
+                    >
+                      <Check className="w-4 h-4" />
+                      Done
+                    </span>
+                  ) : ch.invite_link ? (
+                    <button
+                      type="button"
+                      onClick={() => openExternalTelegram(ch.invite_link)}
+                      style={{ backgroundColor: 'var(--wt-secondary)' }}
+                      className="min-h-[38px] px-3.5 rounded-xl text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                    >
+                      <span>Join</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </button>
+                  ) : (
+                    <span className="text-[11px] font-semibold text-amber-700 shrink-0">
+                      Link Pending
+                    </span>
+                  )}
+                </div>
+              ))
+            )}
           </div>
           <button
             type="button"

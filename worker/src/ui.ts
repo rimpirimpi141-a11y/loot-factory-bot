@@ -8,7 +8,7 @@ import {
   StyledKeyboardButton,
   UserRow,
 } from './types';
-import { escapeHtml } from './telegram';
+import { escapeHtml, resolveChannelJoinUrl } from './telegram';
 
 /**
  * Festive Christmas Seasonal Reply Keyboard (Bot API 9.4 button styles).
@@ -61,12 +61,9 @@ export function buildVerifyGateInlineKeyboard(
   const rows: StyledInlineKeyboardButton[][] = [];
 
   for (const ch of channels) {
-    const label = ch.title ? `Join ${ch.title}` : `Join ${ch.channel_id}`;
-    const joinUrl =
-      ch.invite_link ||
-      (ch.channel_id.startsWith('@')
-        ? `https://t.me/${ch.channel_id.slice(1)}`
-        : 'https://t.me');
+    const label = ch.title ? `Join ${ch.title}` : `Join ${ch.username ? `@${ch.username}` : ch.channel_id}`;
+    const joinUrl = resolveChannelJoinUrl(ch);
+    if (!joinUrl) continue;
     rows.push([
       {
         text: `❄️ ${label}`,

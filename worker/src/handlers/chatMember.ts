@@ -1,12 +1,25 @@
 import {
   applyChannelLeavePenalty,
   getActiveForceChannels,
+  getAllForceChannels,
   getDefaultLogsGroupId,
   getSettings,
+  recordChannelJoinEvent,
   setRawSetting,
+  updateForceChannelHealth,
 } from '../db';
-import { escapeHtml, sendMessage, sendPublicLog } from '../telegram';
-import { Env, TelegramChatMemberUpdated } from '../types';
+import {
+  escapeHtml,
+  getChannelMatchKeys,
+  sendMessage,
+  sendPublicLog,
+} from '../telegram';
+import {
+  Env,
+  ForceChannelRow,
+  TelegramChatJoinRequest,
+  TelegramChatMemberUpdated,
+} from '../types';
 
 function matchesChannelId(
   chatIdStr: string,
@@ -23,10 +36,36 @@ function matchesChannelId(
   return false;
 }
 
+function normalizeInviteForMatch(link: string | undefined | null): string {
+  return String(link || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^http:\/\//, 'https://')
+    .replace(/[/?#]+$/, '');
+}
+
+function matchForceChannel(
+  channels: ForceChannelRow[],
+  chatIdStr: string,
+  chatUsername?: string,
+  inviteLink?: string
+): ForceChannelRow | undefined {
+  const normInvite = normalizeInviteForMatch(inviteLink);
+  return channels.find((ch) => {
+    if (ch.chat_id && matchesChannelId(chatIdStr, chatUsername, ch.chat_id)) return true;
+    if (matchesChannelId(chatIdStr, chatUsername, ch.channel_id)) return true;
+    if (ch.username && matchesChannelId(chatIdStr, chatUsername, `@${ch.username}`)) return true;
+    if (normInvite && ch.invite_link && normalizeInviteForMatch(ch.invite_link) === normInvite) {
+      return true;
+    }
+    return false;
+  });
+}
+
 /**
  * Handles Telegram `my_chat_member` updates (bot promoted/demoted/added/removed
  * in LOGS_GROUP_ID or any configured force-join channel).
- * Strictly null-safe: never throws on missing fields.
+ * Also updates D1 `force_channels` health status automatically.
  */
 export async function handleMyChatMemberUpdate(
   env: Env,
@@ -35,7 +74,7 @@ export async function handleMyChatMemberUpdate(
   try {
     if (!event?.chat) return;
     const chatIdStr = String(event.chat.id);
-    const chatTitle = escapeHtml(event.chat.title || event.chat.username || chatIdStr);
+    const chatTitle = event.chat.title || event.chat.username || chatIdStr;
     const chatUsername = event.chat.username;
     const oldStatus = event.old_chat_member?.status || 'unknown';
     const newStatus = event.new_chat_member?.status || 'unknown';
@@ -50,7 +89,6 @@ export async function handleMyChatMemberUpdate(
       await setRawSetting(env.DB, 'logs_bot_status', newStatus);
       await setRawSetting(env.DB, 'logs_bot_updated_at', String(nowSec));
 
-      // Only attempt to post confirmation when bot is present in the group
       if (newStatus === 'administrator' || newStatus === 'creator' || newStatus === 'member') {
         const icon = newStatus === 'administrator' || newStatus === 'creator' ? '🛡️' : 'ℹ️';
         await sendPublicLog(
@@ -58,7 +96,7 @@ export async function handleMyChatMemberUpdate(
           env,
           `${icon} <b>𝐋𝐨𝐠𝐬 𝐆𝐫𝐨𝐮𝐩 𝐒𝐭𝐚𝐭𝐮𝐬 𝐔𝐩𝐝𝐚𝐭𝐞𝐝</b>\n` +
             `<blockquote>` +
-            `💬 <b>Chat:</b> ${chatTitle} (<code>${escapeHtml(chatIdStr)}</code>)\n` +
+            `💬 <b>Chat:</b> ${escapeHtml(chatTitle)} (<code>${escapeHtml(chatIdStr)}</code>)\n` +
             `🔄 <b>Role Change:</b> <code>${escapeHtml(oldStatus)}</code> → <b>${escapeHtml(newStatus)}</b>\n` +
             `👤 <b>By UID:</b> <code>${escapeHtml(actorId)}</code>` +
             `</blockquote>`
@@ -67,26 +105,54 @@ export async function handleMyChatMemberUpdate(
       return;
     }
 
-    // Track status for any configured force-join channel
-    const channels = await getActiveForceChannels(env.DB, env);
-    const matched = channels.find((ch) =>
-      matchesChannelId(chatIdStr, chatUsername, ch.channel_id)
+    const channels = await getAllForceChannels(env.DB, env);
+    const matched = matchForceChannel(
+      channels,
+      chatIdStr,
+      chatUsername,
+      event.invite_link?.invite_link
     );
 
     if (matched) {
+      const isBotAdmin = newStatus === 'administrator' || newStatus === 'creator';
       await setRawSetting(env.DB, `fc_status:${matched.channel_id}`, newStatus);
       await setRawSetting(env.DB, `fc_updated:${matched.channel_id}`, String(nowSec));
+      await updateForceChannelHealth(env.DB, matched.channel_id, {
+        chat_id: chatIdStr,
+        username: chatUsername || matched.username || null,
+        title: event.chat.title || matched.title || null,
+        status: isBotAdmin ? 'ok' : 'missing_bot_admin',
+        last_error: isBotAdmin
+          ? null
+          : `Bot role is "${newStatus}" — promote bot to Admin.`,
+      });
 
       await sendPublicLog(
         env.DB,
         env,
-        `📢 <b>𝐅𝐨𝐫𝐜𝐞 𝐂𝐡𝐚𝐧𝐧𝐞𝐥 𝐁𝐨𝐭 𝐒𝐭𝐚𝐭𝐮𝐬</b>\n` +
+        `📢 <b>Force Channel Bot Status</b>\n` +
           `<blockquote>` +
-          `📡 <b>Channel:</b> ${chatTitle} (<code>${escapeHtml(matched.channel_id)}</code>)\n` +
+          `📡 <b>Channel:</b> ${escapeHtml(chatTitle)} (<code>${escapeHtml(chatIdStr)}</code>)\n` +
           `🔄 <b>Role Change:</b> <code>${escapeHtml(oldStatus)}</code> → <b>${escapeHtml(newStatus)}</b>\n` +
+          `🩺 <b>Health:</b> ${isBotAdmin ? 'OK' : 'Missing Bot Admin'}\n` +
           `👤 <b>By UID:</b> <code>${escapeHtml(actorId)}</code>` +
           `</blockquote>`
       );
+    } else if (newStatus === 'administrator' || newStatus === 'creator') {
+      // Helpful diagnostic so admin can copy numeric chat_id for private invite channels
+      const hasPendingPrivate = channels.some((c) => c.status === 'needs_chat_id');
+      if (hasPendingPrivate) {
+        await sendPublicLog(
+          env.DB,
+          env,
+          `ℹ️ <b>Bot Promoted in Channel</b>\n` +
+            `<blockquote>` +
+            `📡 <b>Chat:</b> ${escapeHtml(chatTitle)}\n` +
+            `🆔 <b>Chat ID:</b> <code>${escapeHtml(chatIdStr)}</code>\n` +
+            `💡 <i>If this is a private Force Channel, paste this ID in Admin Panel → Force Join Set.</i>` +
+            `</blockquote>`
+        );
+      }
     }
   } catch {
     // Never crash webhook acknowledgment on malformed chat member payloads
@@ -94,9 +160,50 @@ export async function handleMyChatMemberUpdate(
 }
 
 /**
+ * Handles Telegram `chat_join_request` updates for private approval-based channels:
+ * - Auto-links numeric `chat_id` onto matching `force_channels` row by `invite_link`.
+ * - Records `pending` join request in `channel_join_records`.
+ */
+export async function handleChatJoinRequestUpdate(
+  env: Env,
+  event: TelegramChatJoinRequest | undefined
+): Promise<void> {
+  try {
+    if (!event?.chat?.id || !event.from?.id) return;
+    if (event.from.is_bot) return;
+    const chatIdStr = String(event.chat.id);
+    const chatUsername = event.chat.username;
+    const reqInvite = event.invite_link?.invite_link;
+    const userId = Number(event.from.id);
+    if (!Number.isFinite(userId) || userId <= 0) return;
+
+    const channels = await getAllForceChannels(env.DB, env);
+    const matched = matchForceChannel(channels, chatIdStr, chatUsername, reqInvite);
+    if (!matched) return;
+
+    // Auto-resolve numeric chat_id on private invite-only rows
+    if (!matched.chat_id || matched.status === 'needs_chat_id') {
+      await updateForceChannelHealth(env.DB, matched.channel_id, {
+        chat_id: chatIdStr,
+        username: chatUsername || matched.username || null,
+        title: event.chat.title || matched.title || null,
+        invite_link: matched.invite_link || reqInvite || null,
+        status: 'ok',
+        last_error: 'Auto-linked via chat_join_request (verify bot admin via Test Force Channels).',
+      });
+    }
+
+    const keys = Array.from(new Set([...getChannelMatchKeys(matched), chatIdStr.toLowerCase()]));
+    await recordChannelJoinEvent(env.DB, keys, userId, 'pending', 'chat_join_request');
+  } catch {
+    // Non-fatal
+  }
+}
+
+/**
  * Handles Telegram `chat_member` updates (user joins/leaves/is banned in a tracked
- * force-join channel) to immediately sync `users.channel_verified` in D1.
- * Strictly null-safe: never throws on missing fields or unknown users.
+ * force-join channel) to immediately sync `channel_join_records`, `users.channel_verified`,
+ * and trigger the idempotent 30-hour leave penalty.
  */
 export async function handleChatMemberUpdate(
   env: Env,
@@ -111,20 +218,45 @@ export async function handleChatMemberUpdate(
     const chatIdStr = String(event.chat.id);
     const chatUsername = event.chat.username;
     const channels = await getActiveForceChannels(env.DB, env);
-    const isTrackedForceChannel = channels.some((ch) =>
-      matchesChannelId(chatIdStr, chatUsername, ch.channel_id)
+    const matchedChannel = matchForceChannel(
+      channels,
+      chatIdStr,
+      chatUsername,
+      event.invite_link?.invite_link
     );
-    if (!isTrackedForceChannel) return;
+    if (!matchedChannel) return;
+
+    // Auto-link chat_id if matched via private invite_link
+    if (!matchedChannel.chat_id || matchedChannel.status === 'needs_chat_id') {
+      await updateForceChannelHealth(env.DB, matchedChannel.channel_id, {
+        chat_id: chatIdStr,
+        username: chatUsername || matchedChannel.username || null,
+        title: event.chat.title || matchedChannel.title || null,
+        invite_link: matchedChannel.invite_link || event.invite_link?.invite_link || null,
+        status: 'ok',
+        last_error: null,
+      });
+    }
 
     const newStatus = event.new_chat_member.status;
     const isJoined =
       newStatus === 'member' ||
       newStatus === 'administrator' ||
       newStatus === 'creator' ||
-      newStatus === 'restricted';
+      (newStatus === 'restricted' && event.new_chat_member.is_member === true);
+
+    const keys = Array.from(
+      new Set([...getChannelMatchKeys(matchedChannel), chatIdStr.toLowerCase()])
+    );
+    await recordChannelJoinEvent(
+      env.DB,
+      keys,
+      memberUserId,
+      isJoined ? 'joined' : newStatus === 'kicked' ? 'kicked' : 'left',
+      'chat_member'
+    );
 
     if (!isJoined) {
-      // Immediately mark channel_verified = 0 if a user leaves a required channel
       await env.DB.prepare(
         `UPDATE users
          SET channel_verified = 0, updated_at = unixepoch()
@@ -171,7 +303,6 @@ export async function handleChatMemberUpdate(
         );
       }
     } else if (channels.length === 1) {
-      // Fast-path sync when there is a single required channel
       await env.DB.prepare(
         `UPDATE users
          SET channel_verified = 1, updated_at = unixepoch()

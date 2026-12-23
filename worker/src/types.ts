@@ -68,6 +68,13 @@ export interface TelegramChat {
   username?: string;
 }
 
+export interface TelegramChatInviteLink {
+  invite_link: string;
+  name?: string;
+  creates_join_request?: boolean;
+  is_revoked?: boolean;
+}
+
 export interface TelegramMessage {
   message_id: number;
   from?: TelegramUser;
@@ -75,6 +82,11 @@ export interface TelegramMessage {
   date: number;
   text?: string;
   caption?: string;
+  forward_from_chat?: TelegramChat;
+  forward_origin?: {
+    type?: string;
+    chat?: TelegramChat;
+  };
   web_app_data?: {
     data: string;
     button_text: string;
@@ -91,6 +103,7 @@ export interface TelegramCallbackQuery {
 export interface TelegramChatMember {
   status: 'creator' | 'administrator' | 'member' | 'restricted' | 'left' | 'kicked';
   user?: TelegramUser;
+  is_member?: boolean;
   can_post_messages?: boolean;
   can_edit_messages?: boolean;
   can_delete_messages?: boolean;
@@ -101,8 +114,18 @@ export interface TelegramChatMemberUpdated {
   chat: TelegramChat;
   from?: TelegramUser;
   date: number;
+  invite_link?: TelegramChatInviteLink;
   old_chat_member?: TelegramChatMember;
   new_chat_member?: TelegramChatMember;
+}
+
+export interface TelegramChatJoinRequest {
+  chat: TelegramChat;
+  from: TelegramUser;
+  user_chat_id?: number;
+  date: number;
+  bio?: string;
+  invite_link?: TelegramChatInviteLink;
 }
 
 export interface TelegramUpdate {
@@ -111,6 +134,7 @@ export interface TelegramUpdate {
   callback_query?: TelegramCallbackQuery;
   my_chat_member?: TelegramChatMemberUpdated;
   chat_member?: TelegramChatMemberUpdated;
+  chat_join_request?: TelegramChatJoinRequest;
 }
 
 export type DeviceVerifyStatus =
@@ -224,10 +248,22 @@ export interface DeviceMeta {
   owner_exempt?: boolean;
 }
 
+export type ForceChannelHealthStatus =
+  | 'ok'
+  | 'missing_bot_admin'
+  | 'needs_chat_id'
+  | 'error'
+  | 'unknown';
+
 export interface ForceChannelRow {
   channel_id: string;
+  chat_id?: string | null;
+  username?: string | null;
   title: string | null;
   invite_link: string | null;
+  status?: ForceChannelHealthStatus | string | null;
+  last_error?: string | null;
+  checked_at?: number | null;
   is_active: number;
 }
 

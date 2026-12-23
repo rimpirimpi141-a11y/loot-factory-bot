@@ -63,6 +63,7 @@ export interface ForceChannelClient {
   title: string;
   invite_link: string;
   joined: boolean;
+  reason?: string;
 }
 
 export interface ShakeLogClient {

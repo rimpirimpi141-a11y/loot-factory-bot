@@ -104,6 +104,9 @@ export const WinterVfxCanvas: React.FC<WinterVfxCanvasProps> = ({
     }
   }, [burstNonce, burstKind]);
 
+  const burstKindRef = useRef<'snow' | 'sparkle'>(burstKind);
+  burstKindRef.current = burstKind;
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -116,19 +119,34 @@ export const WinterVfxCanvas: React.FC<WinterVfxCanvasProps> = ({
 
     let width = 360;
     let height = 640;
+    let resizeRafId = 0;
 
-    const resize = () => {
+    const applyResize = () => {
+      resizeRafId = 0;
       const rect = canvas.getBoundingClientRect();
-      width = Math.max(1, rect.width || window.innerWidth);
-      height = Math.max(1, rect.height || window.innerHeight);
+      const nextWidth = Math.max(1, Math.round(rect.width || window.innerWidth));
+      const nextHeight = Math.max(1, Math.round(rect.height || window.innerHeight));
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const pixelW = Math.floor(nextWidth * dpr);
+      const pixelH = Math.floor(nextHeight * dpr);
+
+      width = nextWidth;
+      height = nextHeight;
       sizeRef.current = { w: width, h: height };
+
+      if (canvas.width !== pixelW || canvas.height !== pixelH) {
+        canvas.width = pixelW;
+        canvas.height = pixelH;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
     };
 
-    resize();
+    const scheduleResize = () => {
+      if (resizeRafId) return;
+      resizeRafId = window.requestAnimationFrame(applyResize);
+    };
+
+    applyResize();
 
     const flakes: SnowFlake[] = Array.from({ length: flakeCount }, (_, i) => {
       const depth = i % 3; // 0 far, 1 mid, 2 near
@@ -179,6 +197,7 @@ export const WinterVfxCanvas: React.FC<WinterVfxCanvasProps> = ({
 
       // 2. Triggered Snow Puff / Sparkle Burst Particles
       const list = particlesRef.current;
+      const activeKind = burstKindRef.current;
       for (let i = list.length - 1; i >= 0; i--) {
         const p = list[i];
         p.life += 1;
@@ -188,7 +207,7 @@ export const WinterVfxCanvas: React.FC<WinterVfxCanvasProps> = ({
         }
         p.x += p.vx;
         p.y += p.vy;
-        p.vy += p.shape === 'circle' && burstKind === 'snow' ? 0.06 : 0.14;
+        p.vy += p.shape === 'circle' && activeKind === 'snow' ? 0.06 : 0.14;
         p.vx *= 0.985;
         p.rotation += p.spin;
 
@@ -222,15 +241,22 @@ export const WinterVfxCanvas: React.FC<WinterVfxCanvasProps> = ({
       rafId = window.requestAnimationFrame(draw);
     };
 
-    const observer = new ResizeObserver(resize);
-    observer.observe(canvas);
+    const observeTarget = canvas.parentElement || document.documentElement;
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(scheduleResize)
+        : null;
+    observer?.observe(observeTarget);
+    window.addEventListener('resize', scheduleResize, { passive: true });
     rafId = window.requestAnimationFrame(draw);
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      observer.disconnect();
+      if (resizeRafId) window.cancelAnimationFrame(resizeRafId);
+      observer?.disconnect();
+      window.removeEventListener('resize', scheduleResize);
     };
-  }, [flakeCount, burstKind]);
+  }, [flakeCount]);
 
   return <canvas ref={canvasRef} className={className} aria-hidden="true" />;
 };

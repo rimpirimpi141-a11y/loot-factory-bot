@@ -20,6 +20,7 @@ import {
   checkChannelMembership,
   escapeHtml,
   maskUpi,
+  resolveChannelJoinUrl,
   sendMessage,
   sendPublicLog,
 } from '../telegram';
@@ -27,24 +28,25 @@ import { Env, ForceChannelRow } from '../types';
 import { getBotUsername } from './user';
 import { jsonWithCors, resolveMiniAppUserId } from './verify';
 
-function formatChannelForClient(ch: ForceChannelRow, joined: boolean) {
-  const url =
-    ch.invite_link ||
-    (ch.channel_id.startsWith('@')
-      ? `https://t.me/${ch.channel_id.slice(1)}`
-      : 'https://t.me');
+function formatChannelForClient(
+  ch: ForceChannelRow,
+  joined: boolean,
+  reason?: string
+) {
   return {
     channel_id: ch.channel_id,
-    title: ch.title || ch.channel_id,
-    invite_link: url,
+    title: ch.title || (ch.username ? `@${ch.username}` : ch.channel_id),
+    invite_link: resolveChannelJoinUrl(ch),
     joined,
+    ...(reason && !joined ? { reason } : {}),
   };
 }
 
-async function ensureMemberAndSync(env: Env, userId: number) {
+async function ensureMemberAndSync(env: Env, userId: number, context: string) {
   const channels = await getActiveForceChannels(env.DB, env);
-  const check = await checkChannelMembership(env.BOT_TOKEN, channels, userId);
+  const check = await checkChannelMembership(env.BOT_TOKEN, channels, userId, env.DB);
   const missingIds = new Set(check.missing.map((m) => m.channel_id));
+  const diagById = new Map(check.diagnostics.map((d) => [d.channel_id, d]));
   const nextVal = check.allJoined ? 1 : 0;
 
   await env.DB.prepare(
@@ -53,9 +55,32 @@ async function ensureMemberAndSync(env: Env, userId: number) {
     .bind(nextVal, userId)
     .run();
 
+  if (check.hasSystemError) {
+    const errLines = check.diagnostics
+      .filter((d) => d.isConfigOrApiError)
+      .map(
+        (d) =>
+          `• <code>${escapeHtml(d.channel_id)}</code>: ${escapeHtml(d.reason.slice(0, 120))}`
+      )
+      .join('\n');
+    await sendPublicLog(
+      env.DB,
+      env,
+      `⚠️ <b>Force Channel Check Error (${escapeHtml(context)})</b>\n` +
+        `<blockquote>` +
+        `🆔 <b>UID:</b> <code>${userId}</code>\n` +
+        `${errLines}` +
+        `</blockquote>`
+    );
+  }
+
   return {
     allJoined: check.allJoined,
-    channels: channels.map((c) => formatChannelForClient(c, !missingIds.has(c.channel_id))),
+    hasSystemError: check.hasSystemError,
+    channels: channels.map((c) => {
+      const diag = diagById.get(c.channel_id);
+      return formatChannelForClient(c, !missingIds.has(c.channel_id), diag?.isConfigOrApiError ? 'Verification unavailable — check channel or retry.' : undefined);
+    }),
     missingCount: check.missing.length,
   };
 }
@@ -105,7 +130,7 @@ export async function handlePostMiniAppState(
     }
 
     const settings = await getSettings(env.DB, env);
-    const channelSync = await ensureMemberAndSync(env, userId);
+    const channelSync = await ensureMemberAndSync(env, userId, 'miniapp/state');
 
     // If user just finished both channels & device shield, trigger idempotent rewards
     const rewards = await tryCreditVerificationRewards(env.DB, env, userId);
@@ -257,11 +282,17 @@ export async function handlePostClaimDailyShakes(
       );
     }
 
-    const channelSync = await ensureMemberAndSync(env, userId);
+    const channelSync = await ensureMemberAndSync(env, userId, 'miniapp/claim-daily');
     if (!isOwner && !channelSync.allJoined) {
       return jsonWithCors(
         request,
-        { ok: false, reason: 'channel_required', error: 'Join all required Force Channels first!' },
+        {
+          ok: false,
+          reason: 'channel_required',
+          force_channels: channelSync.channels,
+          missing_channels_count: channelSync.missingCount,
+          error: 'Join all required Force Channels first!',
+        },
         403
       );
     }
@@ -355,11 +386,17 @@ export async function handlePostShakeTree(
       );
     }
 
-    const channelSync = await ensureMemberAndSync(env, userId);
+    const channelSync = await ensureMemberAndSync(env, userId, 'shake-tree');
     if (!isOwner && !channelSync.allJoined) {
       return jsonWithCors(
         request,
-        { ok: false, reason: 'channel_required', error: 'Join all required Force Channels before shaking the tree.' },
+        {
+          ok: false,
+          reason: 'channel_required',
+          force_channels: channelSync.channels,
+          missing_channels_count: channelSync.missingCount,
+          error: 'Join all required Force Channels before shaking the tree.',
+        },
         403
       );
     }
@@ -476,13 +513,15 @@ export async function handlePostMiniAppWithdraw(
       );
     }
 
-    const channelSync = await ensureMemberAndSync(env, userId);
+    const channelSync = await ensureMemberAndSync(env, userId, 'miniapp/withdraw');
     if (!isOwner && !channelSync.allJoined) {
       return jsonWithCors(
         request,
         {
           ok: false,
           reason: 'channel_required',
+          force_channels: channelSync.channels,
+          missing_channels_count: channelSync.missingCount,
           error: 'Please stay joined in all required Force Channels to withdraw.',
         },
         403
@@ -606,11 +645,17 @@ export async function handlePostMiniAppRedeemCode(
       );
     }
 
-    const channelSync = await ensureMemberAndSync(env, userId);
+    const channelSync = await ensureMemberAndSync(env, userId, 'miniapp/redeem-code');
     if (!isOwner && !channelSync.allJoined) {
       return jsonWithCors(
         request,
-        { ok: false, reason: 'channel_required', error: 'Join all required Force Channels first!' },
+        {
+          ok: false,
+          reason: 'channel_required',
+          force_channels: channelSync.channels,
+          missing_channels_count: channelSync.missingCount,
+          error: 'Join all required Force Channels first!',
+        },
         403
       );
     }
