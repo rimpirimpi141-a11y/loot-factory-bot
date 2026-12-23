@@ -545,7 +545,8 @@ export async function checkChannelMembership(
   botToken: string,
   channels: ForceChannelRow[],
   userId: number,
-  db?: D1Database
+  db?: D1Database,
+  options?: { useCacheSeconds?: number }
 ): Promise<{
   allJoined: boolean;
   missing: ForceChannelRow[];
@@ -559,6 +560,10 @@ export async function checkChannelMembership(
   const missing: ForceChannelRow[] = [];
   const diagnostics: ChannelCheckDiagnostic[] = [];
   let hasSystemError = false;
+  const cacheSeconds =
+    options?.useCacheSeconds && options.useCacheSeconds > 0
+      ? Math.trunc(options.useCacheSeconds)
+      : 0;
 
   for (const ch of channels) {
     const title = ch.title || ch.channel_id;
@@ -581,6 +586,29 @@ export async function checkChannelMembership(
         isConfigOrApiError: true,
       });
       continue;
+    }
+
+    // Optional short-TTL cache hit (only when caller explicitly allows it) to cut getChatMember spikes
+    if (db && cacheSeconds > 0) {
+      try {
+        const cached = await hasRecordedChannelJoin(db, matchKeys, userId, cacheSeconds);
+        if (cached.matched) {
+          diagnostics.push({
+            channel_id: ch.channel_id,
+            chat_id: ch.chat_id || (lookupRef.startsWith('-') ? lookupRef : null),
+            title,
+            join_url: joinUrl,
+            ok: true,
+            method: 'd1_fallback',
+            status: cached.status || 'joined',
+            reason: `Cached join verified (<${cacheSeconds}s)`,
+            isConfigOrApiError: false,
+          });
+          continue;
+        }
+      } catch {
+        // Fall through to live Telegram getChatMember
+      }
     }
 
     const res = await callTelegram<{ status: string; is_member?: boolean }>(
@@ -798,7 +826,12 @@ export async function verifyTelegramInitData(
 
     const authDate = Number(params.get('auth_date') || 0);
     const nowSec = Math.floor(Date.now() / 1000);
-    if (!Number.isFinite(authDate) || authDate <= 0 || nowSec - authDate > 86400) {
+    if (
+      !Number.isFinite(authDate) ||
+      authDate <= 0 ||
+      nowSec - authDate > 86400 ||
+      authDate - nowSec > 300
+    ) {
       return { valid: false, reason: 'auth_date_expired' };
     }
 

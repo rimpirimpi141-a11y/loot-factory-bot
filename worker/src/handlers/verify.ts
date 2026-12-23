@@ -433,14 +433,15 @@ export async function handlePostVerifyDevice(
     );
 
     if (rewards.referShakesCreditedNow && rewards.referrerId) {
+      const sw = rewards.referShakesAmount === 1 ? 'Shake' : 'Shakes';
       await sendMessage(
         env.BOT_TOKEN,
         rewards.referrerId,
-        `🎄 <b>Ho-Ho-Ho! +${rewards.referShakesAmount} Tree Shake Earned!</b>\n\n` +
+        `🎄 <b>New Referral Verified! +${rewards.referShakesAmount} ${sw} added to your tree.</b>\n\n` +
           `<i>Your friend completed Channel Join + Device Shield — your gift shake is waiting on the tree!</i>\n\n` +
           `<blockquote>` +
           `👤 <b>Verified Friend UID:</b> <code>${uid}</code>\n` +
-          `🎁 <b>Reward:</b> <b>+${rewards.referShakesAmount} Shake${rewards.referShakesAmount === 1 ? '' : 's'}</b>\n` +
+          `🎁 <b>Reward:</b> <b>+${rewards.referShakesAmount} ${sw}</b>\n` +
           `✨ <b>Win Range:</b> ₹${settings.min_shake_reward}–₹${settings.max_shake_reward} per shake` +
           `</blockquote>\n\n` +
           `<i>Tap <b>🎄 Shake Tree</b> to open the Mini App and shake your reward!</i>`

@@ -52,6 +52,20 @@ export function getDefaultLogsGroupId(env: Env): string {
 let schemaReadyPromise: Promise<SchemaHealthReport> | null = null;
 let lastSchemaReport: SchemaHealthReport | null = null;
 
+// Short-lived isolate caches to slash D1 read spikes under burst traffic
+const SETTINGS_CACHE_TTL_MS = 15_000;
+const CHANNELS_CACHE_TTL_MS = 30_000;
+let settingsCache: { value: BotSettings; expiresAt: number } | null = null;
+let activeChannelsCache: { value: ForceChannelRow[]; expiresAt: number } | null = null;
+
+export function invalidateSettingsCache(): void {
+  settingsCache = null;
+}
+
+export function invalidateChannelsCache(): void {
+  activeChannelsCache = null;
+}
+
 /**
  * Resets the isolate-level memoized schema guard so the next ensureSchema(db)
  * re-inspects D1 PRAGMAs and re-applies any missing columns or default seeds.
@@ -59,6 +73,8 @@ let lastSchemaReport: SchemaHealthReport | null = null;
 export function resetSchemaCache(): void {
   schemaReadyPromise = null;
   lastSchemaReport = null;
+  settingsCache = null;
+  activeChannelsCache = null;
 }
 
 async function getTableColumns(
@@ -509,6 +525,7 @@ async function runSchemaBootstrap(
     'CREATE INDEX IF NOT EXISTS idx_users_banned_id ON users (is_banned, user_id)',
     'CREATE INDEX IF NOT EXISTS idx_users_device_hash ON users (device_hash)',
     'CREATE INDEX IF NOT EXISTS idx_users_referrals ON users (referral_count DESC, updated_at ASC)',
+    'CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users (referred_by, is_banned)',
     'CREATE INDEX IF NOT EXISTS idx_withdrawals_status_id ON withdrawals (status, id)',
     'CREATE INDEX IF NOT EXISTS idx_devices_cluster ON devices (account_count, last_seen_at)',
     'CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, id)',
@@ -644,6 +661,11 @@ async function detectSettingsMode(db: D1Database): Promise<'kv' | 'wide'> {
 }
 
 export async function getSettings(db: D1Database, env: Env): Promise<BotSettings> {
+  const nowMs = Date.now();
+  if (settingsCache && nowMs < settingsCache.expiresAt) {
+    return settingsCache.value;
+  }
+
   const defaults: BotSettings = {
     welcome_bonus: 0,
     signup_bonus: 0,
@@ -718,7 +740,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
       const penaltyWinHours = Math.max(1, Number(map.get('penalty_window_hours') ?? defaults.penalty_window_hours) || 30);
       const dailyGiftChannel = (map.get('daily_gift_channel_url') || defaults.daily_gift_channel_url).trim();
 
-      return {
+      const resolvedKv: BotSettings = {
         welcome_bonus: bonusVal,
         signup_bonus: bonusVal,
         refer_bonus: Number(map.get('refer_bonus') ?? defaults.refer_bonus) || 0,
@@ -748,6 +770,8 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
         logs_channel_id: (map.get('logs_channel_id') || defaults.logs_channel_id).trim(),
         strict_force_join: (map.get('strict_force_join') ?? '1') !== '0',
       };
+      settingsCache = { value: resolvedKv, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS };
+      return resolvedKv;
     }
 
     const row = await db
@@ -864,6 +888,7 @@ export async function updateSetting(
         .bind(targetKey, normalized)
         .run();
     }
+    invalidateSettingsCache();
     return;
   }
 
@@ -904,6 +929,7 @@ export async function updateSetting(
     .prepare(`UPDATE settings SET ${key} = ?`)
     .bind(typeof value === 'boolean' ? (value ? 1 : 0) : value)
     .run();
+  invalidateSettingsCache();
 }
 
 export async function isAdmin(db: D1Database, env: Env, userId: number): Promise<boolean> {
@@ -936,6 +962,7 @@ export async function ensureUser(
     .first<Record<string, unknown>>();
 
   if (existingRaw) {
+    const nowSec = Math.floor(Date.now() / 1000);
     await db
       .prepare(
         `UPDATE users
@@ -949,12 +976,16 @@ export async function ensureUser(
       .bind(params.username ?? null, params.firstName ?? null, params.userId)
       .run();
 
-    const refreshedRaw = await db
-      .prepare('SELECT * FROM users WHERE user_id = ?')
-      .bind(params.userId)
-      .first<Record<string, unknown>>();
+    const normalized = normalizeUserRow(existingRaw);
     return {
-      user: normalizeUserRow(refreshedRaw || existingRaw),
+      user: {
+        ...normalized,
+        username: params.username ?? normalized.username,
+        first_name: params.firstName ?? normalized.first_name,
+        created_at: normalized.created_at || nowSec,
+        last_seen_at: nowSec,
+        updated_at: nowSec,
+      },
       isNew: false,
     };
   }
@@ -1222,6 +1253,11 @@ export async function getActiveForceChannels(
     ownerId: getOwnerId(env),
   });
 
+  const nowMs = Date.now();
+  if (activeChannelsCache && nowMs < activeChannelsCache.expiresAt) {
+    return activeChannelsCache.value;
+  }
+
   const rows = await db
     .prepare(
       `SELECT * FROM force_channels
@@ -1230,7 +1266,10 @@ export async function getActiveForceChannels(
     )
     .all<ForceChannelRow>();
   const channels = rows.results || [];
-  if (channels.length > 0) return channels;
+  if (channels.length > 0) {
+    activeChannelsCache = { value: channels, expiresAt: Date.now() + CHANNELS_CACHE_TTL_MS };
+    return channels;
+  }
 
   const fallback = (env.FORCE_CHANNELS || '')
     .split(',')
@@ -1325,6 +1364,7 @@ export async function upsertForceChannelNormalized(
       checkedAt
     )
     .run();
+  invalidateChannelsCache();
 }
 
 export async function updateForceChannelHealth(
@@ -1363,6 +1403,7 @@ export async function updateForceChannelHealth(
       channelId
     )
     .run();
+  invalidateChannelsCache();
 }
 
 export async function deleteForceChannelByRef(
@@ -1381,6 +1422,7 @@ export async function deleteForceChannelByRef(
     )
     .bind(cleaned, cleaned, withoutAt, cleaned)
     .run();
+  invalidateChannelsCache();
   return Number(res.meta?.changes ?? 0);
 }
 
@@ -1408,7 +1450,9 @@ export async function recordChannelJoinEvent(
          ON CONFLICT(channel_key, user_id) DO UPDATE SET
            status = excluded.status,
            source = excluded.source,
-           updated_at = unixepoch()`
+           updated_at = unixepoch()
+         WHERE channel_join_records.status != excluded.status
+            OR channel_join_records.updated_at < unixepoch() - 45`
       )
       .bind(key, uid, status, source)
       .run();
@@ -1418,8 +1462,9 @@ export async function recordChannelJoinEvent(
 export async function hasRecordedChannelJoin(
   db: D1Database,
   channelKeys: Array<string | null | undefined>,
-  userId: number
-): Promise<{ matched: boolean; status?: string; source?: string }> {
+  userId: number,
+  maxAgeSeconds?: number
+): Promise<{ matched: boolean; status?: string; source?: string; updatedAt?: number }> {
   const uid = normalizeUserId(userId);
   if (!uid) return { matched: false };
   const uniqKeys = Array.from(
@@ -1432,21 +1477,30 @@ export async function hasRecordedChannelJoin(
   if (uniqKeys.length === 0) return { matched: false };
 
   const placeholders = uniqKeys.map(() => '?').join(', ');
+  const ageClause =
+    maxAgeSeconds && maxAgeSeconds > 0
+      ? ` AND updated_at >= unixepoch() - ${Math.trunc(maxAgeSeconds)}`
+      : '';
   const row = await db
     .prepare(
-      `SELECT status, source
+      `SELECT status, source, updated_at
        FROM channel_join_records
        WHERE user_id = ?
-         AND channel_key IN (${placeholders})
+         AND channel_key IN (${placeholders})${ageClause}
        ORDER BY updated_at DESC
        LIMIT 1`
     )
     .bind(uid, ...uniqKeys)
-    .first<{ status: string; source: string }>();
+    .first<{ status: string; source: string; updated_at: number }>();
 
   if (!row) return { matched: false };
   const ok = row.status === 'joined' || row.status === 'approved';
-  return { matched: ok, status: row.status, source: row.source };
+  return {
+    matched: ok,
+    status: row.status,
+    source: row.source,
+    updatedAt: Number(row.updated_at || 0),
+  };
 }
 
 /**
@@ -1529,33 +1583,47 @@ export async function tryCreditVerificationRewards(
 
   let referShakesCreditedNow = false;
   const referShakesQty = Math.max(0, Math.trunc(settings.refer_shakes));
-  if (user.referred_by && user.referred_by !== userId && referShakesQty > 0) {
-    const lockRefer = await db
-      .prepare(
-        `UPDATE users
-         SET refer_credited = 1, updated_at = unixepoch()
-         WHERE user_id = ?
-           AND COALESCE(is_banned, 0) = 0
-           AND COALESCE(channel_verified, 0) = 1
-           AND COALESCE(device_verified, 0) = 1
-           AND COALESCE(refer_credited, 0) = 0
-           AND referred_by IS NOT NULL`
-      )
-      .bind(userId)
-      .run();
+  if (user.referred_by && user.referred_by !== userId && referShakesQty > 0 && user.refer_credited !== 1) {
+    // Verify referrer exists & is unbanned BEFORE locking refer_credited = 1
+    const refRow = await db
+      .prepare('SELECT user_id FROM users WHERE user_id = ? AND COALESCE(is_banned, 0) = 0')
+      .bind(user.referred_by)
+      .first<{ user_id: number }>();
 
-    if ((lockRefer.meta?.changes ?? 0) === 1) {
-      const creditRef = await db
+    if (refRow?.user_id) {
+      const lockRefer = await db
         .prepare(
           `UPDATE users
-           SET shakes_balance = COALESCE(shakes_balance, 0) + ?,
-               referral_count = COALESCE(referral_count, 0) + 1,
-               updated_at = unixepoch()
-           WHERE user_id = ? AND COALESCE(is_banned, 0) = 0`
+           SET refer_credited = 1, updated_at = unixepoch()
+           WHERE user_id = ?
+             AND COALESCE(is_banned, 0) = 0
+             AND COALESCE(channel_verified, 0) = 1
+             AND COALESCE(device_verified, 0) = 1
+             AND COALESCE(refer_credited, 0) = 0
+             AND referred_by = ?`
         )
-        .bind(referShakesQty, user.referred_by)
+        .bind(userId, refRow.user_id)
         .run();
-      referShakesCreditedNow = (creditRef.meta?.changes ?? 0) === 1;
+
+      if ((lockRefer.meta?.changes ?? 0) === 1) {
+        const creditRef = await db
+          .prepare(
+            `UPDATE users
+             SET shakes_balance = COALESCE(shakes_balance, 0) + ?,
+                 referral_count = MAX(
+                   COALESCE(referral_count, 0) + 1,
+                   (SELECT COUNT(*) FROM users r
+                    WHERE r.referred_by = users.user_id
+                      AND r.user_id != users.user_id
+                      AND COALESCE(r.is_banned, 0) = 0)
+                 ),
+                 updated_at = unixepoch()
+             WHERE user_id = ? AND COALESCE(is_banned, 0) = 0`
+          )
+          .bind(referShakesQty, refRow.user_id)
+          .run();
+        referShakesCreditedNow = (creditRef.meta?.changes ?? 0) === 1;
+      }
     }
   }
 
@@ -2441,8 +2509,31 @@ export function getLeaderboardPrizeForRank(rank: number, settings: BotSettings):
 }
 
 /**
+ * Returns a user's live referral count directly from `users WHERE referred_by = ?`
+ * (taking MAX with synced `referral_count` so no legacy count is ever lost).
+ */
+export async function getLiveReferralCount(
+  db: D1Database,
+  userId: number,
+  storedCount = 0
+): Promise<number> {
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM users
+       WHERE referred_by = ?
+         AND user_id != ?
+         AND COALESCE(is_banned, 0) = 0`
+    )
+    .bind(userId, userId)
+    .first<{ cnt: number }>();
+  return Math.max(Number(storedCount || 0), Number(row?.cnt || 0));
+}
+
+/**
  * Fetches live Top N inviters (default 10, excluding OWNER_ID and banned accounts)
- * paired with exact configured prize slabs from `settings`.
+ * computed live from `users WHERE referred_by = ?` (taking MAX with `referral_count`)
+ * so existing linked referrals show up immediately without losing any count.
  */
 export async function getTopReferrers(
   db: D1Database,
@@ -2455,12 +2546,23 @@ export async function getTopReferrers(
 
   const rows = await db
     .prepare(
-      `SELECT user_id, first_name, username, COALESCE(referral_count, 0) AS referral_count
-       FROM users
-       WHERE COALESCE(is_banned, 0) = 0
-         AND user_id != ?
-         AND COALESCE(referral_count, 0) > 0
-       ORDER BY referral_count DESC, updated_at ASC
+      `SELECT u.user_id,
+              u.first_name,
+              u.username,
+              MAX(COALESCE(u.referral_count, 0), COALESCE(r.linked_cnt, 0)) AS referral_count
+       FROM users u
+       LEFT JOIN (
+         SELECT referred_by, COUNT(*) AS linked_cnt
+         FROM users
+         WHERE referred_by IS NOT NULL
+           AND referred_by != user_id
+           AND COALESCE(is_banned, 0) = 0
+         GROUP BY referred_by
+       ) r ON r.referred_by = u.user_id
+       WHERE COALESCE(u.is_banned, 0) = 0
+         AND u.user_id != ?
+         AND MAX(COALESCE(u.referral_count, 0), COALESCE(r.linked_cnt, 0)) > 0
+       ORDER BY referral_count DESC, u.updated_at ASC
        LIMIT ?`
     )
     .bind(ownerId, limit)
@@ -2783,5 +2885,7 @@ export async function hardResetAllSeasonData(
       ),
   ]);
 
+  invalidateSettingsCache();
+  invalidateChannelsCache();
   return { ok: true, newSeasonEpoch: nowSec, leaderboardEndAt: lbEnd };
 }

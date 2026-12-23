@@ -4,6 +4,7 @@ import {
   ensureOwnerUnflagged,
   ensureUser,
   getActiveForceChannels,
+  getLiveReferralCount,
   getOwnerId,
   getRecentReferralPenalties,
   getRecentShakeLogs,
@@ -42,17 +43,28 @@ function formatChannelForClient(
   };
 }
 
-async function ensureMemberAndSync(env: Env, userId: number, context: string) {
+async function ensureMemberAndSync(
+  env: Env,
+  userId: number,
+  context: string,
+  options?: { useCacheSeconds?: number }
+) {
   const channels = await getActiveForceChannels(env.DB, env);
-  const check = await checkChannelMembership(env.BOT_TOKEN, channels, userId, env.DB);
+  const check = await checkChannelMembership(
+    env.BOT_TOKEN,
+    channels,
+    userId,
+    env.DB,
+    options
+  );
   const missingIds = new Set(check.missing.map((m) => m.channel_id));
   const diagById = new Map(check.diagnostics.map((d) => [d.channel_id, d]));
   const nextVal = check.allJoined ? 1 : 0;
 
   await env.DB.prepare(
-    'UPDATE users SET channel_verified = ?, updated_at = unixepoch() WHERE user_id = ?'
+    'UPDATE users SET channel_verified = ?, updated_at = unixepoch() WHERE user_id = ? AND COALESCE(channel_verified, 0) != ?'
   )
-    .bind(nextVal, userId)
+    .bind(nextVal, userId, nextVal)
     .run();
 
   if (check.hasSystemError) {
@@ -130,16 +142,19 @@ export async function handlePostMiniAppState(
     }
 
     const settings = await getSettings(env.DB, env);
-    const channelSync = await ensureMemberAndSync(env, userId, 'miniapp/state');
+    const channelSync = await ensureMemberAndSync(env, userId, 'miniapp/state', {
+      useCacheSeconds: 45,
+    });
 
     // If user just finished both channels & device shield, trigger idempotent rewards
     const rewards = await tryCreditVerificationRewards(env.DB, env, userId);
     if (rewards.referShakesCreditedNow && rewards.referrerId) {
+      const sw = rewards.referShakesAmount === 1 ? 'Shake' : 'Shakes';
       await sendMessage(
         env.BOT_TOKEN,
         rewards.referrerId,
-        `🎄 <b>Ho-Ho-Ho! +${rewards.referShakesAmount} Tree Shake Earned!</b>\n\n` +
-          `<blockquote>👤 <b>Verified Friend UID:</b> <code>${userId}</code>\n🎁 <b>Credited:</b> <b>+${rewards.referShakesAmount} Shake</b></blockquote>\n` +
+        `🎄 <b>New Referral Verified! +${rewards.referShakesAmount} ${sw} added to your tree.</b>\n\n` +
+          `<blockquote>👤 <b>Verified Friend UID:</b> <code>${userId}</code>\n🎁 <b>Credited:</b> <b>+${rewards.referShakesAmount} ${sw}</b></blockquote>\n` +
           `<i>Open the Christmas Tree Mini App to shake your reward!</i>`
       );
       await sendPublicLog(
@@ -161,12 +176,20 @@ export async function handlePostMiniAppState(
     const dailyCooldownSeconds = Math.max(0, cooldown - elapsed);
     const dailyReady = dailyCooldownSeconds === 0;
 
-    const [botUsername, recentShakes, recentWithdrawals, recentPenalties, leaderboardEntries] = await Promise.all([
+    const [
+      botUsername,
+      recentShakes,
+      recentWithdrawals,
+      recentPenalties,
+      leaderboardEntries,
+      liveReferralCount,
+    ] = await Promise.all([
       getBotUsername(env.BOT_TOKEN),
       getRecentShakeLogs(env.DB, userId, 15),
       getRecentWithdrawals(env.DB, userId, 15),
       getRecentReferralPenalties(env.DB, userId, 15),
       getTopReferrers(env.DB, env, 10),
+      getLiveReferralCount(env.DB, userId, freshUser.referral_count),
     ]);
 
     return jsonWithCors(request, {
@@ -185,7 +208,7 @@ export async function handlePostMiniAppState(
         balance: Number(freshUser.balance || 0),
         total_earned: Number(freshUser.total_earned || 0),
         total_withdrawn: Number(freshUser.total_withdrawn || 0),
-        referral_count: Number(freshUser.referral_count || 0),
+        referral_count: liveReferralCount,
         upi_id: freshUser.upi_id,
         shakes_balance: Number(freshUser.shakes_balance || 0),
         total_shakes_used: Number(freshUser.total_shakes_used || 0),
@@ -737,6 +760,11 @@ export async function handlePostMiniAppLeaderboard(
       getTopReferrers(env.DB, env, 10),
       getUser(env.DB, auth.userId),
     ]);
+    const liveReferralCount = await getLiveReferralCount(
+      env.DB,
+      auth.userId,
+      user?.referral_count ?? 0
+    );
 
     return jsonWithCors(request, {
       ok: true,
@@ -744,7 +772,7 @@ export async function handlePostMiniAppLeaderboard(
       prizes: [settings.lb_prize_1, settings.lb_prize_2, settings.lb_prize_3],
       prize_4_10: settings.lb_prize_4_10,
       entries,
-      my_referrals: Number(user?.referral_count ?? 0),
+      my_referrals: liveReferralCount,
     });
   } catch (err) {
     console.error('[miniapp-leaderboard] error', err instanceof Error ? err.message : String(err));

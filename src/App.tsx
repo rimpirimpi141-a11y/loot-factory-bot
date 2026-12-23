@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Share2,
   Ticket,
+  TreePine,
   Trophy,
   Vibrate,
   Volume2,
@@ -265,40 +266,84 @@ export function App() {
     [flushStaleSeasonCache]
   );
 
-  // Initialize Telegram WebApp SDK
+  // Initialize Telegram WebApp SDK with URL hash/query fallback & brief hydration retry
   useEffect(() => {
-    const tg = window.Telegram?.WebApp;
-    tg?.ready?.();
-    tg?.expand?.();
+    let cancelled = false;
+    let attempt = 0;
+    const maxAttempts = 10; // ~500ms total wait for slower Telegram WebViews
 
-    const rawInit = (tg?.initData || '').trim();
-    const unsafeUid = Number(tg?.initDataUnsafe?.user?.id || 0);
-    let parsedUid = Number.isFinite(unsafeUid) && unsafeUid > 0 ? Math.trunc(unsafeUid) : 0;
-
-    if (!parsedUid && rawInit) {
-      try {
-        const params = new URLSearchParams(rawInit);
-        const uRaw = params.get('user');
-        if (uRaw) {
-          const u = JSON.parse(uRaw) as { id?: number | string };
-          const id = Math.trunc(Number(u?.id || 0));
-          if (Number.isSafeInteger(id) && id > 0) parsedUid = id;
-        }
-      } catch {
-        // ignore parse failure
+    const extractLaunchContext = () => {
+      const tg = window.Telegram?.WebApp;
+      if (tg) {
+        tg.ready?.();
+        tg.expand?.();
       }
-    }
 
-    if (!rawInit || !parsedUid) {
+      let rawInit = (tg?.initData || '').trim();
+      if (!rawInit && window.location.hash) {
+        try {
+          const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+          const fromHash = (hashParams.get('tgWebAppData') || '').trim();
+          if (fromHash) rawInit = fromHash;
+        } catch {
+          // ignore malformed hash
+        }
+      }
+      if (!rawInit && window.location.search) {
+        try {
+          const searchParams = new URLSearchParams(window.location.search);
+          const fromSearch = (searchParams.get('tgWebAppData') || '').trim();
+          if (fromSearch) rawInit = fromSearch;
+        } catch {
+          // ignore malformed query
+        }
+      }
+
+      const unsafeUid = Number(tg?.initDataUnsafe?.user?.id || 0);
+      let parsedUid = Number.isFinite(unsafeUid) && unsafeUid > 0 ? Math.trunc(unsafeUid) : 0;
+
+      if (!parsedUid && rawInit) {
+        try {
+          const params = new URLSearchParams(rawInit);
+          const uRaw = params.get('user');
+          if (uRaw) {
+            const u = JSON.parse(uRaw) as { id?: number | string };
+            const id = Math.trunc(Number(u?.id || 0));
+            if (Number.isSafeInteger(id) && id > 0) parsedUid = id;
+          }
+        } catch {
+          // ignore parse failure
+        }
+      }
+
+      return { rawInit, parsedUid };
+    };
+
+    const tryBoot = () => {
+      if (cancelled) return;
+      const { rawInit, parsedUid } = extractLaunchContext();
+      if (rawInit && parsedUid) {
+        setInTelegram(true);
+        setInitData(rawInit);
+        setUserId(parsedUid);
+        void fetchState(rawInit, parsedUid, false);
+        return;
+      }
+
+      attempt += 1;
+      if (attempt < maxAttempts) {
+        window.setTimeout(tryBoot, 50);
+        return;
+      }
+
       setInTelegram(false);
       setLoading(false);
-      return;
-    }
+    };
 
-    setInTelegram(true);
-    setInitData(rawInit);
-    setUserId(parsedUid);
-    void fetchState(rawInit, parsedUid, false);
+    tryBoot();
+    return () => {
+      cancelled = true;
+    };
   }, [fetchState]);
 
   const handleOpenGiftFromTree = useCallback(async (): Promise<{ ok: boolean; reward?: number }> => {
@@ -610,7 +655,7 @@ export function App() {
   const referralLink = useMemo(() => {
     const botUser = appState?.bot_username || 'SantasSnowVaultBot';
     const uid = appState?.user.user_id || userId;
-    return `https://t.me/${botUser}?start=ref_${uid}`;
+    return `https://t.me/${botUser}?start=${uid}`;
   }, [appState?.bot_username, appState?.user.user_id, userId]);
 
   const handleCopyReferral = () => {
@@ -859,9 +904,18 @@ export function App() {
       {/* Clean Compact Sticky Header (52px) — Top Bar Contract */}
       <header className="sticky top-0 z-30 wt-card-bar border-b">
         <div className="max-w-5xl mx-auto px-4 h-[52px] flex items-center justify-between gap-4">
-          <span className="font-display text-[17px] font-bold text-[var(--wt-ink)] whitespace-nowrap shrink-0 truncate">
-            {appState.brand_name}
-          </span>
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 text-white shadow-sm"
+              style={{ backgroundColor: 'var(--wt-secondary)' }}
+              aria-hidden="true"
+            >
+              <TreePine className="w-4 h-4" />
+            </span>
+            <span className="font-display text-[17px] font-bold text-[var(--wt-ink)] whitespace-nowrap shrink-0 truncate">
+              {appState.brand_name}
+            </span>
+          </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className="text-xs font-extrabold text-[var(--wt-ink)] tabular-nums whitespace-nowrap">
               ₹{appState.user.balance.toFixed(2)}

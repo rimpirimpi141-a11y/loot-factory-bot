@@ -3,6 +3,7 @@ import {
   ensureOwnerUnflagged,
   ensureUser,
   getActiveForceChannels,
+  getLiveReferralCount,
   getOwnerId,
   getSettings,
   getTopReferrers,
@@ -60,10 +61,22 @@ export function resolveVerifyUrl(env: Env, origin: string, userId: number): stri
   return `${base}${sep}uid=${userId}`;
 }
 
+export function parseStartReferrerId(startArg?: string): number | null {
+  if (!startArg) return null;
+  const cleaned = startArg.trim();
+  const match =
+    cleaned.match(/^(\d+)$/) ||
+    cleaned.match(/^ref[_-]?(\d+)$/i) ||
+    cleaned.match(/^r_(\d+)$/i);
+  if (!match) return null;
+  return normalizeUserId(match[1]);
+}
+
 export async function syncChannelVerification(
   env: Env,
   user: UserRow,
-  context = 'bot'
+  context = 'bot',
+  options?: { useCacheSeconds?: number }
 ): Promise<{
   allJoined: boolean;
   hasSystemError: boolean;
@@ -71,7 +84,13 @@ export async function syncChannelVerification(
   channels: Awaited<ReturnType<typeof getActiveForceChannels>>;
 }> {
   const channels = await getActiveForceChannels(env.DB, env);
-  const check = await checkChannelMembership(env.BOT_TOKEN, channels, user.user_id, env.DB);
+  const check = await checkChannelMembership(
+    env.BOT_TOKEN,
+    channels,
+    user.user_id,
+    env.DB,
+    options
+  );
 
   const newVal = check.allJoined ? 1 : 0;
   if (newVal !== user.channel_verified) {
@@ -173,8 +192,7 @@ export async function handleStartCommand(
   const userId = normalizeUserId(from.id);
   if (!userId) return;
 
-  const referredBy =
-    startArg && /^\d+$/.test(startArg.trim()) ? normalizeUserId(startArg.trim()) : null;
+  const referredBy = parseStartReferrerId(startArg);
 
   const { user, isNew } = await ensureUser(env.DB, {
     userId,
@@ -217,7 +235,9 @@ export async function handleStartCommand(
   const settings = await getSettings(env.DB, env);
   const ownerId = getOwnerId(env);
   const isOwner = user.user_id === ownerId;
-  const sync = await syncChannelVerification(env, user, 'bot/start');
+  const sync = await syncChannelVerification(env, user, 'bot/start', {
+    useCacheSeconds: 45,
+  });
   const devCheck = await syncAndCheckDeviceVerification(env, user.user_id, settings);
   const rewards = await tryCreditVerificationRewards(env.DB, env, user.user_id);
   const finalUser = (await getUser(env.DB, user.user_id)) || devCheck.user;
@@ -239,10 +259,9 @@ export async function handleStartCommand(
     await sendMessage(
       env.BOT_TOKEN,
       rewards.referrerId,
-      `🎄 <b>Ho-Ho-Ho! +${rewards.referShakesAmount} Tree ${sw} Earned!</b>\n\n` +
-        `<i>Your friend joined &amp; passed Device Shield!</i>\n` +
+      `🎄 <b>New Referral Verified! +${rewards.referShakesAmount} ${sw} added to your tree.</b>\n\n` +
         `<blockquote>👤 <b>Friend UID:</b> <code>${finalUser.user_id}</code>\n🎁 <b>Added:</b> <b>+${rewards.referShakesAmount} ${sw}</b></blockquote>\n` +
-        `<i>Tap <b>Bonus / Shake Tree</b> to open the Mini App and unwrap your gift!</i>`
+        `<i>Tap <b>🎄 Shake Tree</b> to open the Mini App and unwrap your gift!</i>`
     );
     await sendPublicLog(
       env.DB,
@@ -508,7 +527,16 @@ export async function handleUserTextAction(
   switch (text) {
     case '💰 My Vault':
     case 'Balance': {
-      await sendMessage(env.BOT_TOKEN, msg.chat.id, formatBalanceCard(user, settings));
+      const liveRefs = await getLiveReferralCount(
+        env.DB,
+        user.user_id,
+        user.referral_count
+      );
+      await sendMessage(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        formatBalanceCard({ ...user, referral_count: liveRefs }, settings)
+      );
       return true;
     }
 
@@ -568,7 +596,12 @@ export async function handleUserTextAction(
     case 'Bonus': {
       const ownerId = getOwnerId(env);
       const isOwner = user.user_id === ownerId;
-      const syncBonus = await syncChannelVerification(env, user, 'bot/shake-tree');
+      const syncBonus = await syncChannelVerification(
+        env,
+        user,
+        'bot/shake-tree',
+        { useCacheSeconds: 45 }
+      );
       const devCheckBonus = await syncAndCheckDeviceVerification(env, user.user_id, settings);
       const freshBonusUser = devCheckBonus.user;
       const verifyUrl = resolveVerifyUrl(env, origin, freshBonusUser.user_id);
@@ -725,11 +758,14 @@ export async function handleUserTextAction(
     case '🎁 Invite & Shakes':
     case 'Refer & Earn':
     case 'Refer': {
-      const botUsername = await getBotUsername(env.BOT_TOKEN);
+      const [botUsername, liveRefs] = await Promise.all([
+        getBotUsername(env.BOT_TOKEN),
+        getLiveReferralCount(env.DB, user.user_id, user.referral_count),
+      ]);
       await sendMessage(
         env.BOT_TOKEN,
         msg.chat.id,
-        formatReferCard(user, botUsername, settings)
+        formatReferCard({ ...user, referral_count: liveRefs }, botUsername, settings)
       );
       return true;
     }
@@ -808,7 +844,7 @@ export async function handleUserCallback(
       await sendMessage(
         env.BOT_TOKEN,
         rewards.referrerId,
-        `🎄 <b>Ho-Ho-Ho! +${rewards.referShakesAmount} Tree ${sw} Earned!</b>\nUID <code>${userId}</code> verified! Open the Mini App to shake your gift.`
+        `🎄 <b>New Referral Verified! +${rewards.referShakesAmount} ${sw} added to your tree.</b>\nUID <code>${userId}</code> verified — open the Mini App to shake your gift!`
       );
       await sendPublicLog(
         env.DB,

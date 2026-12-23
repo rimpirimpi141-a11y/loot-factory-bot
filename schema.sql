@@ -159,6 +159,7 @@ CREATE TABLE IF NOT EXISTS referral_penalties (
 CREATE INDEX IF NOT EXISTS idx_users_banned_id ON users (is_banned, user_id);
 CREATE INDEX IF NOT EXISTS idx_users_device_hash ON users (device_hash);
 CREATE INDEX IF NOT EXISTS idx_users_referrals ON users (referral_count DESC, updated_at ASC);
+CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users (referred_by, is_banned);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_status_id ON withdrawals (status, id);
 CREATE INDEX IF NOT EXISTS idx_devices_cluster ON devices (account_count, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, id);
