@@ -481,13 +481,14 @@ export async function handleUserTextAction(
       return true;
     }
 
+    case '🏆 Top 10 Board':
     case '🏆 Top 3 Board': {
-      const top3 = await getTopReferrers(env.DB, env, 3);
+      const top10 = await getTopReferrers(env.DB, env, 10);
       const verifyUrl = resolveVerifyUrl(env, origin, user.user_id);
       await sendMessage(
         env.BOT_TOKEN,
         msg.chat.id,
-        formatLeaderboardCard(top3, settings),
+        formatLeaderboardCard(top10, settings),
         {
           reply_markup: {
             inline_keyboard: [

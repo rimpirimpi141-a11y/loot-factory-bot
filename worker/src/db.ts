@@ -9,6 +9,7 @@ import {
   LOCKED_LOGS_GROUP_ID,
   LOCKED_OWNER_ID,
   LeaderboardEntry,
+  ReferralPenaltyRow,
   ShakeLogRow,
   UserRow,
   WithdrawalRow,
@@ -224,6 +225,16 @@ async function runSchemaBootstrap(
       source TEXT NOT NULL DEFAULT 'tree_shake',
       created_at INTEGER NOT NULL DEFAULT (unixepoch())
     )`,
+    `CREATE TABLE IF NOT EXISTS referral_penalties (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      referred_user_id INTEGER NOT NULL UNIQUE,
+      referrer_user_id INTEGER NOT NULL,
+      penalty_amount REAL NOT NULL DEFAULT 1,
+      joined_at INTEGER NOT NULL,
+      left_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      channel_id TEXT,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )`,
   ];
 
   for (const sql of ddlStatements) {
@@ -253,6 +264,7 @@ async function runSchemaBootstrap(
     ['shakes_balance', 'INTEGER DEFAULT 0'],
     ['total_shakes_used', 'INTEGER DEFAULT 0'],
     ['last_daily_shake_at', 'INTEGER DEFAULT 0'],
+    ['joined_at', 'INTEGER DEFAULT 0'],
     ['created_at', 'INTEGER'],
     ['last_seen_at', 'INTEGER'],
     ['updated_at', 'INTEGER'],
@@ -281,6 +293,15 @@ async function runSchemaBootstrap(
       )
       .run();
   }
+
+  // Ensure joined_at is always populated from created_at / unixepoch for 30h penalty tracking
+  await db
+    .prepare(
+      `UPDATE users
+       SET joined_at = COALESCE(NULLIF(joined_at, 0), NULLIF(created_at, 0), unixepoch())
+       WHERE joined_at IS NULL OR joined_at = 0`
+    )
+    .run();
 
   // Backfill `users.last_seen_at` from legacy `last_seen` via COALESCE
   if (userCols.has('last_seen')) {
@@ -413,10 +434,13 @@ async function runSchemaBootstrap(
          ('bot_brand_name', 'Santa''s Snow Vault'),
          ('season_epoch', '1'),
          ('leaderboard_end_at', '0'),
-         ('lb_prize_1', '30'),
-         ('lb_prize_2', '20'),
-         ('lb_prize_3', '10'),
+         ('lb_prize_1', '100'),
+         ('lb_prize_2', '70'),
+         ('lb_prize_3', '50'),
+         ('lb_prize_4_10', '20'),
          ('lb_last_paid_epoch', '0'),
+         ('penalty_amount', '1'),
+         ('penalty_window_hours', '30'),
          ('daily_gift_channel_url', 'https://t.me/smartmoneyboost2'),
          ('maintenance', '0'),
          ('verify_required', '1'),
@@ -448,6 +472,7 @@ async function runSchemaBootstrap(
     'CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, id)',
     'CREATE INDEX IF NOT EXISTS idx_shake_logs_user_id ON shake_logs (user_id, id)',
     'CREATE INDEX IF NOT EXISTS idx_gift_code_claims_user ON gift_code_claims (code, user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_referral_penalties_referrer ON referral_penalties (referrer_user_id, id)',
   ];
   for (const idx of indexStatements) {
     try {
@@ -538,6 +563,7 @@ function normalizeUserRow(raw: Record<string, unknown>): UserRow {
     shakes_balance: Math.max(0, Math.trunc(Number(raw.shakes_balance ?? 0) || 0)),
     total_shakes_used: Math.max(0, Math.trunc(Number(raw.total_shakes_used ?? 0) || 0)),
     last_daily_shake_at: Number(raw.last_daily_shake_at ?? 0) || 0,
+    joined_at: Number(raw.joined_at ?? createdAt) || createdAt,
     created_at: createdAt,
     last_seen_at: lastSeenAt,
     updated_at: updatedAt,
@@ -589,10 +615,13 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
     bot_brand_name: "Santa's Snow Vault",
     season_epoch: 1,
     leaderboard_end_at: 0,
-    lb_prize_1: 30,
-    lb_prize_2: 20,
-    lb_prize_3: 10,
+    lb_prize_1: 100,
+    lb_prize_2: 70,
+    lb_prize_3: 50,
+    lb_prize_4_10: 20,
     lb_last_paid_epoch: 0,
+    penalty_amount: 1,
+    penalty_window_hours: 30,
     daily_gift_channel_url: 'https://t.me/smartmoneyboost2',
     maintenance: false,
     verify_required: true,
@@ -640,7 +669,10 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
       const lbPrize1 = Math.max(0, Number(map.get('lb_prize_1') ?? defaults.lb_prize_1) || 0);
       const lbPrize2 = Math.max(0, Number(map.get('lb_prize_2') ?? defaults.lb_prize_2) || 0);
       const lbPrize3 = Math.max(0, Number(map.get('lb_prize_3') ?? defaults.lb_prize_3) || 0);
+      const lbPrize4To10 = Math.max(0, Number(map.get('lb_prize_4_10') ?? defaults.lb_prize_4_10) || 0);
       const lbLastPaid = Math.max(0, Math.trunc(Number(map.get('lb_last_paid_epoch') ?? 0) || 0));
+      const penaltyAmt = Math.max(0, Number(map.get('penalty_amount') ?? defaults.penalty_amount) || 1);
+      const penaltyWinHours = Math.max(1, Number(map.get('penalty_window_hours') ?? defaults.penalty_window_hours) || 30);
       const dailyGiftChannel = (map.get('daily_gift_channel_url') || defaults.daily_gift_channel_url).trim();
 
       return {
@@ -660,7 +692,10 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
         lb_prize_1: lbPrize1,
         lb_prize_2: lbPrize2,
         lb_prize_3: lbPrize3,
+        lb_prize_4_10: lbPrize4To10,
         lb_last_paid_epoch: lbLastPaid,
+        penalty_amount: penaltyAmt,
+        penalty_window_hours: penaltyWinHours,
         daily_gift_channel_url: dailyGiftChannel.startsWith('https://') ? dailyGiftChannel : defaults.daily_gift_channel_url,
         maintenance: (map.get('maintenance') ?? '0') === '1',
         verify_required: (map.get('verify_required') ?? '1') !== '0',
@@ -702,7 +737,10 @@ export async function getSettings(db: D1Database, env: Env): Promise<BotSettings
       lb_prize_1: Math.max(0, Number(row.lb_prize_1 ?? defaults.lb_prize_1) || 0),
       lb_prize_2: Math.max(0, Number(row.lb_prize_2 ?? defaults.lb_prize_2) || 0),
       lb_prize_3: Math.max(0, Number(row.lb_prize_3 ?? defaults.lb_prize_3) || 0),
+      lb_prize_4_10: Math.max(0, Number(row.lb_prize_4_10 ?? defaults.lb_prize_4_10) || 0),
       lb_last_paid_epoch: Math.max(0, Math.trunc(Number(row.lb_last_paid_epoch ?? 0) || 0)),
+      penalty_amount: Math.max(0, Number(row.penalty_amount ?? defaults.penalty_amount) || 1),
+      penalty_window_hours: Math.max(1, Number(row.penalty_window_hours ?? defaults.penalty_window_hours) || 30),
       daily_gift_channel_url: String(row.daily_gift_channel_url || defaults.daily_gift_channel_url).trim(),
       maintenance: Number(row.maintenance ?? 0) === 1,
       verify_required: Number(row.verify_required ?? 1) !== 0,
@@ -803,7 +841,10 @@ export async function updateSetting(
     'lb_prize_1',
     'lb_prize_2',
     'lb_prize_3',
+    'lb_prize_4_10',
     'lb_last_paid_epoch',
+    'penalty_amount',
+    'penalty_window_hours',
     'daily_gift_channel_url',
     'maintenance',
     'verify_required',
@@ -890,8 +931,8 @@ export async function ensureUser(
          user_id, username, first_name, referred_by,
          balance, total_earned, total_withdrawn, referral_count,
          channel_verified, device_verified, signup_credited, refer_credited,
-         is_banned, created_at, last_seen_at, updated_at
-       ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, unixepoch(), unixepoch(), unixepoch())`
+         is_banned, joined_at, created_at, last_seen_at, updated_at
+       ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, unixepoch(), unixepoch(), unixepoch(), unixepoch())`
     )
     .bind(
       params.userId,
@@ -2124,18 +2165,29 @@ export async function getRecentWithdrawals(
 }
 
 /**
- * Fetches live Top N inviters (excluding OWNER_ID and banned accounts)
- * paired with configured prize amounts from `settings`.
+ * Returns the exact reward slab for a 1-indexed leaderboard rank:
+ * 1st = ₹100, 2nd = ₹70, 3rd = ₹50, 4th–10th = ₹20 each (configurable via settings).
+ */
+export function getLeaderboardPrizeForRank(rank: number, settings: BotSettings): number {
+  if (rank === 1) return settings.lb_prize_1;
+  if (rank === 2) return settings.lb_prize_2;
+  if (rank === 3) return settings.lb_prize_3;
+  if (rank >= 4 && rank <= 10) return settings.lb_prize_4_10;
+  return 0;
+}
+
+/**
+ * Fetches live Top N inviters (default 10, excluding OWNER_ID and banned accounts)
+ * paired with exact configured prize slabs from `settings`.
  */
 export async function getTopReferrers(
   db: D1Database,
   env: Env,
-  limit = 3
+  limit = 10
 ): Promise<LeaderboardEntry[]> {
   await ensureSchema(db);
   const ownerId = getOwnerId(env);
   const settings = await getSettings(db, env);
-  const prizes = [settings.lb_prize_1, settings.lb_prize_2, settings.lb_prize_3];
 
   const rows = await db
     .prepare(
@@ -2155,19 +2207,23 @@ export async function getTopReferrers(
       referral_count: number;
     }>();
 
-  return (rows.results || []).map((r, idx) => ({
-    rank: idx + 1,
-    user_id: Number(r.user_id),
-    first_name: (r.first_name || 'Holiday Player').trim(),
-    username: r.username || null,
-    referral_count: Number(r.referral_count || 0),
-    prize: Number(prizes[idx] ?? 0),
-  }));
+  return (rows.results || []).map((r, idx) => {
+    const rank = idx + 1;
+    return {
+      rank,
+      user_id: Number(r.user_id),
+      first_name: (r.first_name || 'Holiday Player').trim(),
+      username: r.username || null,
+      referral_count: Number(r.referral_count || 0),
+      prize: getLeaderboardPrizeForRank(rank, settings),
+    };
+  });
 }
 
 /**
- * Atomically pays out the configured Top 3 Leaderboard prizes to `users.balance`
- * and prevents double-payout for the same `leaderboard_end_at` round via `lb_last_paid_epoch`.
+ * Atomically pays out the configured Top 10 Leaderboard prizes (1st ₹100, 2nd ₹70,
+ * 3rd ₹50, 4th–10th ₹20 each) to `users.balance` and prevents double-payout
+ * for the same `leaderboard_end_at` round via `lb_last_paid_epoch`.
  */
 export async function payoutLeaderboardPrizes(
   db: D1Database,
@@ -2191,7 +2247,7 @@ export async function payoutLeaderboardPrizes(
     };
   }
 
-  const winners = (await getTopReferrers(db, env, 3)).filter((w) => w.prize > 0);
+  const winners = (await getTopReferrers(db, env, 10)).filter((w) => w.prize > 0);
   if (winners.length === 0) {
     return {
       ok: false,
@@ -2223,4 +2279,245 @@ export async function payoutLeaderboardPrizes(
 
   await db.batch(stmts);
   return { ok: true, paidRoundEpoch: roundKey, winners };
+}
+
+/**
+ * Idempotent 30-hour channel-leave penalty:
+ * If a referred user leaves a required force-join channel within 30 hours of joining,
+ * deduct ₹1 (or configured `penalty_amount`) from the referrer's wallet ONCE per referral,
+ * floored at ₹0 so the balance never goes negative, and log the event in `referral_penalties`.
+ */
+export async function applyChannelLeavePenalty(
+  db: D1Database,
+  env: Env,
+  referredUserId: number,
+  channelId: string
+): Promise<{
+  applied: boolean;
+  reason?: string;
+  penaltyAmount?: number;
+  referrerId?: number;
+  newBalance?: number;
+  hoursSinceJoin?: number;
+}> {
+  await ensureSchema(db);
+  const referred = await getUser(db, referredUserId);
+  if (!referred) return { applied: false, reason: 'user_not_found' };
+  if (!referred.referred_by || referred.referred_by === referredUserId) {
+    return { applied: false, reason: 'no_referrer' };
+  }
+  if (referred.refer_credited !== 1) {
+    return { applied: false, reason: 'referral_not_credited' };
+  }
+
+  const settings = await getSettings(db, env);
+  const penaltyAmount = Math.max(0, Number(settings.penalty_amount || 1));
+  const windowHours = Math.max(1, Number(settings.penalty_window_hours || 30));
+  const windowSeconds = windowHours * 3600;
+  if (penaltyAmount <= 0) return { applied: false, reason: 'penalty_disabled' };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const joinedAt = Number(referred.joined_at || referred.created_at || nowSec);
+  const elapsedSec = Math.max(0, nowSec - joinedAt);
+  if (elapsedSec > windowSeconds) {
+    return { applied: false, reason: 'outside_window' };
+  }
+
+  const ownerId = getOwnerId(env);
+  if (referred.referred_by === ownerId) {
+    // Keep owner permanently protected from automated deduction flags if desired;
+    // still skip silently so owner test accounts aren't unexpectedly dinged.
+    return { applied: false, reason: 'owner_exempt' };
+  }
+
+  // Idempotent lock: UNIQUE(referred_user_id) guarantees once-per-referral penalty
+  const insertLock = await db
+    .prepare(
+      `INSERT OR IGNORE INTO referral_penalties (
+         referred_user_id, referrer_user_id, penalty_amount, joined_at, left_at, channel_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, unixepoch())`
+    )
+    .bind(
+      referredUserId,
+      referred.referred_by,
+      penaltyAmount,
+      joinedAt,
+      nowSec,
+      channelId
+    )
+    .run();
+
+  if ((insertLock.meta?.changes ?? 0) !== 1) {
+    return { applied: false, reason: 'already_penalized' };
+  }
+
+  // Floor wallet at ₹0 so balance never goes negative
+  await db
+    .prepare(
+      `UPDATE users
+       SET balance = MAX(0, ROUND(COALESCE(balance, 0) - ?, 2)),
+           updated_at = unixepoch()
+       WHERE user_id = ?`
+    )
+    .bind(penaltyAmount, referred.referred_by)
+    .run();
+
+  const updatedReferrer = await getUser(db, referred.referred_by);
+  return {
+    applied: true,
+    penaltyAmount,
+    referrerId: referred.referred_by,
+    newBalance: Number(updatedReferrer?.balance ?? 0),
+    hoursSinceJoin: Math.round((elapsedSec / 3600) * 10) / 10,
+  };
+}
+
+export async function getRecentReferralPenalties(
+  db: D1Database,
+  referrerUserId: number,
+  limit = 15
+): Promise<ReferralPenaltyRow[]> {
+  await ensureSchema(db);
+  const rows = await db
+    .prepare(
+      `SELECT id, referred_user_id, referrer_user_id, penalty_amount, joined_at, left_at, channel_id, created_at
+       FROM referral_penalties
+       WHERE referrer_user_id = ?
+       ORDER BY id DESC
+       LIMIT ?`
+    )
+    .bind(referrerUserId, limit)
+    .all<ReferralPenaltyRow>();
+  return rows.results || [];
+}
+
+/**
+ * Generates a safe pre-reset backup summary JSON snapshot (row counts + total balance + top 10).
+ */
+export async function exportResetBackupSummary(
+  db: D1Database,
+  env: Env
+): Promise<Record<string, unknown>> {
+  await ensureSchema(db);
+  const [usersAgg, wdAgg, shakeAgg, giftAgg, penAgg, top10] = await Promise.all([
+    db.prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(balance), 0) AS bal, COALESCE(SUM(referral_count), 0) AS refs FROM users').first<{ cnt: number; bal: number; refs: number }>(),
+    db.prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS amt FROM withdrawals').first<{ cnt: number; amt: number }>(),
+    db.prepare('SELECT COUNT(*) AS cnt FROM shake_logs').first<{ cnt: number }>(),
+    db.prepare('SELECT COUNT(*) AS cnt FROM gift_codes').first<{ cnt: number }>(),
+    db.prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(penalty_amount), 0) AS amt FROM referral_penalties').first<{ cnt: number; amt: number }>(),
+    getTopReferrers(db, env, 10),
+  ]);
+
+  return {
+    exported_at: new Date().toISOString(),
+    users_count: Number(usersAgg?.cnt || 0),
+    total_wallet_balance: Math.round(Number(usersAgg?.bal || 0) * 100) / 100,
+    total_referrals: Number(usersAgg?.refs || 0),
+    withdrawals_count: Number(wdAgg?.cnt || 0),
+    withdrawals_total: Math.round(Number(wdAgg?.amt || 0) * 100) / 100,
+    shake_logs_count: Number(shakeAgg?.cnt || 0),
+    gift_codes_count: Number(giftAgg?.cnt || 0),
+    penalties_count: Number(penAgg?.cnt || 0),
+    penalties_total: Math.round(Number(penAgg?.amt || 0) * 100) / 100,
+    top_10_snapshot: top10.map((t) => ({ rank: t.rank, user_id: t.user_id, referrals: t.referral_count })),
+  };
+}
+
+/**
+ * Complete Hard Reset — wipes ALL old Loot Factory data to 0 across D1 tables,
+ * resets balances/referrals/shakes/joined_at, clears penalty/gift/shake/withdrawal logs,
+ * keeps OWNER_ID verified & exempt, bumps season_epoch, and seeds Top 10 prize slabs.
+ */
+export async function hardResetAllSeasonData(
+  db: D1Database,
+  env: Env
+): Promise<{ ok: boolean; newSeasonEpoch: number; leaderboardEndAt: number }> {
+  await ensureSchema(db);
+  const ownerId = getOwnerId(env);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const lbEnd = nowSec + 72 * 3600;
+
+  await db.batch([
+    db.prepare('DELETE FROM referral_penalties'),
+    db.prepare('DELETE FROM shake_logs'),
+    db.prepare('DELETE FROM withdrawals'),
+    db.prepare('DELETE FROM gift_code_claims'),
+    db.prepare('DELETE FROM gift_claims'),
+    db.prepare('DELETE FROM gift_codes'),
+    db.prepare('DELETE FROM broadcast_jobs'),
+    db
+      .prepare(
+        `UPDATE users
+         SET balance = 0,
+             total_earned = 0,
+             total_withdrawn = 0,
+             referral_count = 0,
+             referred_by = NULL,
+             signup_credited = 0,
+             refer_credited = 0,
+             shakes_balance = 0,
+             total_shakes_used = 0,
+             last_daily_shake_at = 0,
+             last_bonus_at = 0,
+             pending_action = NULL,
+             channel_verified = 0,
+             device_verified = 0,
+             device_verified_at = 0,
+             device_hash = NULL,
+             is_banned = 0,
+             joined_at = ?,
+             updated_at = ?
+         WHERE user_id != ?`
+      )
+      .bind(nowSec, nowSec, ownerId),
+    db
+      .prepare(
+        `UPDATE users
+         SET balance = 0,
+             total_earned = 0,
+             total_withdrawn = 0,
+             referral_count = 0,
+             shakes_balance = 0,
+             total_shakes_used = 0,
+             last_daily_shake_at = 0,
+             last_bonus_at = 0,
+             pending_action = NULL,
+             device_verified = 1,
+             device_verified_at = ?,
+             is_banned = 0,
+             updated_at = ?
+         WHERE user_id = ?`
+      )
+      .bind(nowSec, nowSec, ownerId),
+    db
+      .prepare(
+        `DELETE FROM devices
+         WHERE COALESCE(first_user_id, 0) != ?
+           AND COALESCE(meta_json, '') NOT LIKE ?`
+      )
+      .bind(ownerId, `%${ownerId}%`),
+    db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES
+         ('season_epoch', ?, ?),
+         ('require_reverify_epoch', ?, ?),
+         ('leaderboard_end_at', ?, ?),
+         ('lb_prize_1', '100', ?),
+         ('lb_prize_2', '70', ?),
+         ('lb_prize_3', '50', ?),
+         ('lb_prize_4_10', '20', ?),
+         ('lb_last_paid_epoch', '0', ?),
+         ('penalty_amount', '1', ?),
+         ('penalty_window_hours', '30', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .bind(
+        String(nowSec), nowSec,
+        String(nowSec), nowSec,
+        String(lbEnd), nowSec,
+        nowSec, nowSec, nowSec, nowSec, nowSec, nowSec, nowSec
+      ),
+  ]);
+
+  return { ok: true, newSeasonEpoch: nowSec, leaderboardEndAt: lbEnd };
 }

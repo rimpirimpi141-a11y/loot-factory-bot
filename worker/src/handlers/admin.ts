@@ -1,6 +1,7 @@
 import {
   approveWithdrawal,
   ensureSchema,
+  exportResetBackupSummary,
   forceReverifyAllNonOwners,
   getActiveBroadcastJob,
   getActiveForceChannels,
@@ -12,6 +13,7 @@ import {
   getSettings,
   getTopReferrers,
   getUser,
+  hardResetAllSeasonData,
   isAdmin,
   listUsersSafe,
   parseDeviceMeta,
@@ -408,18 +410,30 @@ export async function handleAdminTextInput(
     return true;
   }
 
-  if (action === 'adm:lb_prize_1' || action === 'adm:lb_prize_2' || action === 'adm:lb_prize_3') {
+  if (
+    action === 'adm:lb_prize_1' ||
+    action === 'adm:lb_prize_2' ||
+    action === 'adm:lb_prize_3' ||
+    action === 'adm:lb_prize_4_10'
+  ) {
     const val = Math.round(Number(text) * 100) / 100;
     if (!Number.isFinite(val) || val < 0) {
       await sendMessage(env.BOT_TOKEN, msg.chat.id, '⚠️ Enter a valid non-negative prize amount (₹).');
       return true;
     }
-    const key = action === 'adm:lb_prize_1' ? 'lb_prize_1' : action === 'adm:lb_prize_2' ? 'lb_prize_2' : 'lb_prize_3';
+    const key =
+      action === 'adm:lb_prize_1'
+        ? 'lb_prize_1'
+        : action === 'adm:lb_prize_2'
+          ? 'lb_prize_2'
+          : action === 'adm:lb_prize_3'
+            ? 'lb_prize_3'
+            : 'lb_prize_4_10';
     await updateSetting(env.DB, key, val);
     await sendMessage(
       env.BOT_TOKEN,
       msg.chat.id,
-      `✅ Updated <b>${key.replace('_', ' ')}</b> to <b>₹${val}</b>.`,
+      `✅ Updated <b>${key.replace(/_/g, ' ')}</b> to <b>₹${val}</b>.`,
       { reply_markup: buildAdminMainInlineKeyboard() }
     );
     return true;
@@ -1336,18 +1350,18 @@ export async function handleAdminCallback(
       notice = `\n✅ <b>Updated:</b> Timer set to <code>+${hours}h</code> from now.`;
     } else if (data === 'adm:lb_pay_confirm') {
       await answerCallbackQuery(env.BOT_TOKEN, cb.id);
-      const top3 = await getTopReferrers(env.DB, env, 3);
-      const lines = top3.length > 0
-        ? top3.map((w) => `#${w.rank} <code>${w.user_id}</code> (${w.referral_count} ref) → <b>+₹${w.prize}</b>`).join('\n')
+      const top10 = await getTopReferrers(env.DB, env, 10);
+      const lines = top10.length > 0
+        ? top10.map((w) => `#${w.rank} <code>${w.user_id}</code> (${w.referral_count} ref) → <b>+₹${w.prize}</b>`).join('\n')
         : '<i>No eligible inviters found.</i>';
       await renderScreen(
         env,
         chatId,
         msgId,
-        `🏆 <b>Confirm Top 3 Prize Payout</b>\n\n<blockquote>${lines}</blockquote>\n\n<i>Credits users.balance atomically and prevents duplicate payouts for this round.</i>`,
+        `🏆 <b>Confirm Top 10 Prize Payout</b>\n\n<blockquote>${lines}</blockquote>\n\n<i>Credits users.balance atomically and prevents duplicate payouts for this round.</i>`,
         [
           [
-            { text: '✅ Pay Top 3 Now', callback_data: 'adm:lb_pay_run', style: 'success' },
+            { text: '✅ Pay Top 10 Now', callback_data: 'adm:lb_pay_run', style: 'success' },
             { text: '⬅️ Cancel', callback_data: 'adm:lb', style: 'danger' },
           ],
         ]
@@ -1359,7 +1373,7 @@ export async function handleAdminCallback(
         await answerCallbackQuery(env.BOT_TOKEN, cb.id, paid.error || 'Payout failed', true);
         notice = `\n⚠️ <b>${escapeHtml(paid.error || 'Payout skipped')}</b>`;
       } else {
-        await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Top 3 prizes credited!');
+        await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Top 10 prizes credited!');
         for (const w of paid.winners) {
           await sendMessage(
             env.BOT_TOKEN,
@@ -1371,7 +1385,7 @@ export async function handleAdminCallback(
         await sendPublicLog(
           env.DB,
           env,
-          `🏆 <b>Leaderboard Prizes Paid</b>\n<blockquote>` +
+          `🏆 <b>Top 10 Leaderboard Prizes Paid</b>\n<blockquote>` +
             paid.winners.map((w) => `#${w.rank} UID <code>${w.user_id}</code>: +₹${w.prize}`).join('\n') +
             `</blockquote>`
         );
@@ -1382,29 +1396,30 @@ export async function handleAdminCallback(
     }
 
     const s = await getSettings(env.DB, env);
-    const top3 = await getTopReferrers(env.DB, env, 3);
+    const top10 = await getTopReferrers(env.DB, env, 10);
     const nowSec = Math.floor(Date.now() / 1000);
     const endLabel = s.leaderboard_end_at > 0
       ? s.leaderboard_end_at > nowSec
         ? `${new Date(s.leaderboard_end_at * 1000).toISOString().replace('T', ' ').slice(0, 16)} UTC`
         : 'Ended (ready to pay)'
       : 'Not set';
-    const topLines = top3.length > 0
-      ? top3.map((w) => `#${w.rank} <code>${w.user_id}</code> ${escapeHtml(w.first_name)} — <b>${w.referral_count}</b> ref (₹${w.prize})`).join('\n')
+    const topLines = top10.length > 0
+      ? top10.map((w) => `#${w.rank} <code>${w.user_id}</code> ${escapeHtml(w.first_name)} — <b>${w.referral_count}</b> ref (₹${w.prize})`).join('\n')
       : '<i>No verified invites yet.</i>';
 
     await renderScreen(
       env,
       chatId,
       msgId,
-      `🏆 <b>Leaderboard Settings</b>\n\n` +
+      `🏆 <b>Top 10 Leaderboard Settings</b>\n\n` +
         `<blockquote>` +
         `⏳ <b>Ends At:</b> <code>${escapeHtml(endLabel)}</code>\n` +
         `🥇 <b>1st Prize:</b> ₹${s.lb_prize_1}\n` +
         `🥈 <b>2nd Prize:</b> ₹${s.lb_prize_2}\n` +
-        `🥉 <b>3rd Prize:</b> ₹${s.lb_prize_3}` +
+        `🥉 <b>3rd Prize:</b> ₹${s.lb_prize_3}\n` +
+        `🏅 <b>4th–10th Each:</b> ₹${s.lb_prize_4_10}` +
         `</blockquote>\n\n` +
-        `<b>Live Top 3 Inviters:</b>\n<blockquote>${topLines}</blockquote>${notice}`,
+        `<b>Live Top 10 Inviters:</b>\n<blockquote>${topLines}</blockquote>${notice}`,
       [
         [
           { text: '+24h', callback_data: 'adm:lb_preset:24', style: 'primary' },
@@ -1418,10 +1433,13 @@ export async function handleAdminCallback(
         [
           { text: `1st (₹${s.lb_prize_1})`, callback_data: 'adm:lb_ask:p1', style: 'success' },
           { text: `2nd (₹${s.lb_prize_2})`, callback_data: 'adm:lb_ask:p2', style: 'success' },
-          { text: `3rd (₹${s.lb_prize_3})`, callback_data: 'adm:lb_ask:p3', style: 'success' },
         ],
         [
-          { text: '💸 Payout Top 3 Prizes', callback_data: 'adm:lb_pay_confirm', style: 'danger' },
+          { text: `3rd (₹${s.lb_prize_3})`, callback_data: 'adm:lb_ask:p3', style: 'success' },
+          { text: `4–10 (₹${s.lb_prize_4_10})`, callback_data: 'adm:lb_ask:p410', style: 'success' },
+        ],
+        [
+          { text: '💸 Payout Top 10 Prizes', callback_data: 'adm:lb_pay_confirm', style: 'danger' },
         ],
         [
           { text: '« Back', callback_data: 'adm:main', style: 'primary' },
@@ -1442,6 +1460,7 @@ export async function handleAdminCallback(
       p1: { action: 'adm:lb_prize_1', prompt: '🥇 Reply with new <b>1st Place Prize</b> (₹):' },
       p2: { action: 'adm:lb_prize_2', prompt: '🥈 Reply with new <b>2nd Place Prize</b> (₹):' },
       p3: { action: 'adm:lb_prize_3', prompt: '🥉 Reply with new <b>3rd Place Prize</b> (₹):' },
+      p410: { action: 'adm:lb_prize_4_10', prompt: '🏅 Reply with new <b>4th–10th Place Prize Each</b> (₹):' },
     };
     const chosen = map[kind];
     if (!chosen) return true;
@@ -1772,6 +1791,115 @@ export async function handleAdminCallback(
     await answerCallbackQuery(env.BOT_TOKEN, cb.id);
     await setPendingAction(env.DB, userId, 'adm:disable_gift');
     await sendMessage(env.BOT_TOKEN, chatId, '🚫 Reply with the Gift Code to disable:');
+    return true;
+  }
+
+  // 11. Safe Hard Reset & Backup Export (Strictly OWNER_ID only)
+  if (
+    data === 'adm:reset_menu' ||
+    data === 'adm:reset_export' ||
+    data === 'adm:reset_confirm' ||
+    data === 'adm:reset_execute'
+  ) {
+    if (userId !== getOwnerId(env)) {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Owner only action.', true);
+      return true;
+    }
+
+    if (data === 'adm:reset_export') {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Exporting backup summary...');
+      const snap = await exportResetBackupSummary(env.DB, env);
+      const jsonText = JSON.stringify(snap, null, 2);
+      await sendMessage(
+        env.BOT_TOKEN,
+        chatId,
+        `📦 <b>Pre-Reset D1 Backup Summary</b>\n\n` +
+          `<pre>${escapeHtml(jsonText.slice(0, 3500))}</pre>\n\n` +
+          `<i>For a full SQL dump, run locally:</i>\n` +
+          `<code>npx wrangler d1 export loot_factory_db --remote --output=backup-before-reset.sql</code>`
+      );
+      return true;
+    }
+
+    if (data === 'adm:reset_confirm') {
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+      await renderScreen(
+        env,
+        chatId,
+        msgId,
+        `⚠️ <b>FINAL WARNING: Wipe ALL Old Data?</b>\n\n` +
+          `This will permanently zero:\n` +
+          `• All wallet balances &amp; total earned/withdrawn\n` +
+          `• All referral counts &amp; shake credits\n` +
+          `• All withdrawal, shake, gift code, broadcast &amp; penalty logs\n` +
+          `• Leaderboard entries (resets to fresh Top 10: ₹100/₹70/₹50/₹20)\n\n` +
+          `<i>Your owner account (<code>${getOwnerId(env)}</code>) stays verified &amp; exempt.</i>`,
+        [
+          [
+            { text: '🧹 YES, HARD RESET TO 0', callback_data: 'adm:reset_execute', style: 'danger' },
+          ],
+          [
+            { text: '⬅️ Cancel & Go Back', callback_data: 'adm:reset_menu', style: 'primary' },
+          ],
+        ]
+      );
+      return true;
+    }
+
+    if (data === 'adm:reset_execute') {
+      const result = await hardResetAllSeasonData(env.DB, env);
+      await answerCallbackQuery(env.BOT_TOKEN, cb.id, 'Hard reset complete!');
+      await sendPublicLog(
+        env.DB,
+        env,
+        `🧹 <b>Season Hard Reset Completed</b>\n<blockquote>🆔 <b>By Owner:</b> <code>${userId}</code>\n🔄 <b>New Season Epoch:</b> <code>${result.newSeasonEpoch}</code>\n🏆 <b>Leaderboard:</b> 100/70/50/20 (+72h timer)</blockquote>`
+      );
+      await renderScreen(
+        env,
+        chatId,
+        msgId,
+        `✅ <b>Hard Reset Complete!</b>\n\n` +
+          `<blockquote>` +
+          `🔄 <b>New Season Epoch:</b> <code>${result.newSeasonEpoch}</code>\n` +
+          `🏆 <b>Top 10 Slabs:</b> ₹100 / ₹70 / ₹50 / ₹20 (4th–10th)\n` +
+          `⏱ <b>Leave Penalty:</b> ₹1 within 30h (floor ₹0)\n` +
+          `🛡️ <b>Owner Exempt:</b> Preserved` +
+          `</blockquote>\n\n` +
+          `<i>All Mini App clients automatically flush stale state on next open.</i>`,
+        [[{ text: '« Back to Admin Vault', callback_data: 'adm:main', style: 'primary' }]]
+      );
+      return true;
+    }
+
+    await answerCallbackQuery(env.BOT_TOKEN, cb.id);
+    const snap = await exportResetBackupSummary(env.DB, env);
+    await renderScreen(
+      env,
+      chatId,
+      msgId,
+      `🧹 <b>Hard Reset &amp; Backup Center</b>\n\n` +
+        `<i>Safely export a backup snapshot before wiping all legacy season data to 0.</i>\n\n` +
+        `<blockquote>` +
+        `👥 <b>Users:</b> ${snap.users_count}\n` +
+        `💰 <b>Total Wallets:</b> ₹${snap.total_wallet_balance}\n` +
+        `🤝 <b>Total Referrals:</b> ${snap.total_referrals}\n` +
+        `💸 <b>Withdrawals:</b> ${snap.withdrawals_count} (₹${snap.withdrawals_total})\n` +
+        `🎄 <b>Shake Logs:</b> ${snap.shake_logs_count}\n` +
+        `🎟️ <b>Gift Codes:</b> ${snap.gift_codes_count}\n` +
+        `⚠️ <b>Penalties Logged:</b> ${snap.penalties_count}` +
+        `</blockquote>`,
+      [
+        [
+          { text: '📦 Export Backup Summary', callback_data: 'adm:reset_export', style: 'primary' },
+        ],
+        [
+          { text: '🧹 Wipe All Old Data (Confirm)', callback_data: 'adm:reset_confirm', style: 'danger' },
+        ],
+        [
+          { text: '« Back', callback_data: 'adm:main', style: 'primary' },
+        ],
+      ]
+    );
     return true;
   }
 

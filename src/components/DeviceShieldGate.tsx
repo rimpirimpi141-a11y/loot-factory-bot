@@ -149,53 +149,68 @@ export const DeviceShieldGate: React.FC<DeviceShieldGateProps> = ({
   const isDone = result?.kind === 'ok' || result?.kind === 'warn';
 
   return (
-    <div className="w-full max-w-[440px] mx-auto snow-glass rounded-[28px] p-5 sm:p-6 relative z-10">
-      <div className="flex items-center justify-between pb-3.5 mb-4 border-b border-[#cbe0f2]">
+    <div className="w-full max-w-[440px] mx-auto wt-card rounded-[28px] p-5 sm:p-6 relative z-10">
+      <div className="flex items-center justify-between pb-3.5 mb-4 border-b border-[var(--wt-border)]">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-xl bg-[#ffe7ea] border border-[#f8bdc4] flex items-center justify-center text-[#c81e32] shrink-0">
+          <div
+            className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
+            style={{ backgroundColor: 'var(--wt-accent-soft)', color: 'var(--wt-accent)' }}
+          >
             <ShieldCheck className="w-4 h-4" />
           </div>
-          <span className="font-display text-base font-bold text-[#0f2e28] truncate">
+          <span className="font-display text-base font-bold text-[var(--wt-ink)] truncate">
             {brandName}
           </span>
         </div>
-        <span className="font-mono text-[11.5px] text-[#45687f] whitespace-nowrap shrink-0 tabular-nums">
+        <span className="font-mono text-[11.5px] text-[var(--wt-ink-muted)] whitespace-nowrap shrink-0 tabular-nums">
           UID {userId}
         </span>
       </div>
 
-      {/* Sunlit Radar Scanner */}
       <div className="flex flex-col items-center text-center pt-1 pb-4">
         <div className="relative w-[88px] h-[88px] flex items-center justify-center mb-3.5">
           {scanning && (
-            <div className="lf-radar-ring absolute inset-0 rounded-full border-2 border-[#c81e32]/35" />
+            <div
+              className="lf-radar-ring absolute inset-0 rounded-full border-2"
+              style={{ borderColor: 'var(--wt-accent)' }}
+            />
           )}
           <div
-            className={`relative w-[72px] h-[72px] rounded-full overflow-hidden border-2 flex items-center justify-center transition-colors duration-300 ${
-              result?.kind === 'ok'
-                ? 'border-[#0e855c] bg-[#e2f8ef]'
-                : result?.kind === 'warn'
-                  ? 'border-[#d9890b] bg-[#fff4d6]'
-                  : result?.kind === 'err'
-                    ? 'border-[#c81e32] bg-[#ffe7ea]'
-                    : 'border-[#b9d7ee] bg-[#eef7ff]'
-            }`}
+            className="relative w-[72px] h-[72px] rounded-full overflow-hidden border-2 flex items-center justify-center transition-colors duration-300"
+            style={{
+              borderColor:
+                result?.kind === 'ok'
+                  ? '#0f766e'
+                  : result?.kind === 'warn'
+                    ? '#b87306'
+                    : result?.kind === 'err'
+                      ? '#c21d2f'
+                      : 'var(--wt-border)',
+              backgroundColor:
+                result?.kind === 'ok'
+                  ? '#e6f7f5'
+                  : result?.kind === 'warn'
+                    ? '#fff5d6'
+                    : result?.kind === 'err'
+                      ? '#ffecef'
+                      : 'var(--wt-surface-strong)',
+            }}
           >
             {scanning && <div className="lf-radar-sweep absolute inset-0 rounded-full" />}
             <div className="relative z-10">
               {result?.kind === 'err' ? (
-                <ShieldX className="w-7 h-7 text-[#c81e32]" />
+                <ShieldX className="w-7 h-7 text-[#c21d2f]" />
               ) : result?.kind === 'warn' ? (
-                <ShieldAlert className="w-7 h-7 text-[#b87a09]" />
+                <ShieldAlert className="w-7 h-7 text-[#b87306]" />
               ) : result?.kind === 'ok' ? (
-                <ShieldCheck className="w-7 h-7 text-[#0e6b4a]" />
+                <ShieldCheck className="w-7 h-7 text-[#0f766e]" />
               ) : (
-                <ShieldCheck className="w-7 h-7 text-[#c81e32]" />
+                <ShieldCheck className="w-7 h-7" style={{ color: 'var(--wt-accent)' }} />
               )}
             </div>
           </div>
         </div>
-        <h1 className="font-display text-xl font-bold text-[#0f2e28] mb-1.5 text-balance">
+        <h1 className="font-display text-xl font-bold text-[var(--wt-ink)] mb-1.5 text-balance">
           {result
             ? result.title
             : reverifyRequired
@@ -206,72 +221,69 @@ export const DeviceShieldGate: React.FC<DeviceShieldGateProps> = ({
                   ? 'Scanning Device Shield'
                   : 'One Device Check Away'}
         </h1>
-        <p className="text-[13px] text-[#3b5a55] leading-relaxed max-w-[330px]">
+        <p className="text-[13px] text-[var(--wt-ink-muted)] leading-relaxed max-w-[330px]">
           {result
             ? result.message
-            : 'Device Shield keeps every holiday drop fair — one real phone per account before you shake the snow tree.'}
+            : 'Device Shield keeps every holiday drop fair — one real device per account before shaking the tree.'}
         </p>
       </div>
 
-      {/* 2-Step Gate Summary */}
-      <div className="grid grid-cols-2 gap-2.5 pb-4 mb-4 border-b border-[#cbe0f2] text-xs">
+      <div className="grid grid-cols-2 gap-2.5 pb-4 mb-4 border-b border-[var(--wt-border)] text-xs">
         <div className="space-y-0.5">
-          <div className="text-[#56768a]">Step 1 · Channels</div>
-          <div className="font-bold text-[#0e6b4a]">
+          <div className="text-[var(--wt-ink-muted)]">Step 1 · Channels</div>
+          <div className="font-bold" style={{ color: 'var(--wt-secondary)' }}>
             {channelVerified ? 'Joined & Verified' : 'Pending'}
           </div>
         </div>
         <div className="space-y-0.5 text-right">
-          <div className="text-[#56768a]">Step 2 · Device Shield</div>
-          <div className="font-bold text-[#c81e32]">
+          <div className="text-[var(--wt-ink-muted)]">Step 2 · Device Shield</div>
+          <div className="font-bold" style={{ color: 'var(--wt-accent)' }}>
             {isDone ? 'Verified' : reverifyRequired ? 'Refresh needed' : scanning ? 'Scanning' : 'Ready'}
           </div>
         </div>
       </div>
 
-      {/* Clean Signal Summary */}
-      <div className="divide-y divide-[#d9eaf8] mb-4 text-xs">
+      <div className="divide-y divide-[var(--wt-border)] mb-4 text-xs">
         <div className="flex items-center justify-between py-2">
-          <span className="text-[#56768a]">Platform</span>
-          <span className="font-mono text-[#0f2e28] truncate max-w-[200px]">
+          <span className="text-[var(--wt-ink-muted)]">Platform</span>
+          <span className="font-mono text-[var(--wt-ink)] truncate max-w-[200px]">
             {signals?.platform || 'Scanning...'}
           </span>
         </div>
         <div className="flex items-center justify-between py-2">
-          <span className="text-[#56768a]">Display</span>
-          <span className="font-mono text-[#0f2e28]">
+          <span className="text-[var(--wt-ink-muted)]">Display</span>
+          <span className="font-mono text-[var(--wt-ink)]">
             {signals
               ? `${signals.screen.width}×${signals.screen.height} @${signals.screen.pixelRatio}x`
               : 'Scanning...'}
           </span>
         </div>
         <div className="flex items-center justify-between py-2">
-          <span className="text-[#56768a]">GPU Renderer</span>
-          <span className="font-mono text-[#0f2e28] truncate max-w-[200px]">
+          <span className="text-[var(--wt-ink-muted)]">GPU Renderer</span>
+          <span className="font-mono text-[var(--wt-ink)] truncate max-w-[200px]">
             {signals?.webglRenderer || 'Scanning...'}
           </span>
         </div>
         <div className="flex items-center justify-between py-2">
-          <span className="text-[#56768a]">Canvas &amp; Audio</span>
-          <span className="font-mono text-[#0f2e28]">
+          <span className="text-[var(--wt-ink-muted)]">Canvas &amp; Audio</span>
+          <span className="font-mono text-[var(--wt-ink)]">
             {signals ? `${signals.canvasFingerprint.slice(0, 8)} · ${signals.audioFingerprint.slice(0, 6)}` : 'Computing...'}
           </span>
         </div>
       </div>
 
-      {/* Copyable SHA-256 Hash */}
-      <div className="bg-[#eef6fd] border border-[#cbe0f2] rounded-2xl p-3.5 mb-4">
+      <div className="rounded-2xl p-3.5 mb-4 border border-[var(--wt-border)] bg-white/80">
         <div className="flex items-center justify-between mb-1.5">
-          <span className="text-[11.5px] font-medium text-[#45687f]">SHA-256 Device Hash</span>
+          <span className="text-[11.5px] font-medium text-[var(--wt-ink-muted)]">SHA-256 Device Hash</span>
           <button
             type="button"
             onClick={handleCopyHash}
             disabled={!deviceHash}
-            className="inline-flex items-center gap-1.5 min-h-[32px] px-2.5 rounded-lg bg-white border border-[#c3dbf0] text-[11.5px] font-semibold text-[#0f2e28] hover:bg-[#f4faff] transition-colors cursor-pointer disabled:opacity-45"
+            className="inline-flex items-center gap-1.5 min-h-[34px] px-2.5 rounded-lg bg-white border border-[var(--wt-border)] text-[11.5px] font-semibold text-[var(--wt-ink)] hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-45"
           >
             {copied ? (
               <>
-                <Check className="w-3 h-3 text-[#0e6b4a]" />
+                <Check className="w-3 h-3 text-[#0f766e]" />
                 <span>Copied</span>
               </>
             ) : (
@@ -282,7 +294,7 @@ export const DeviceShieldGate: React.FC<DeviceShieldGateProps> = ({
             )}
           </button>
         </div>
-        <div className="font-mono text-[11px] text-[#1c445c] break-all leading-relaxed select-all">
+        <div className="font-mono text-[11px] text-[var(--wt-ink)] break-all leading-relaxed select-all">
           {deviceHash || 'Generating hardware signature...'}
         </div>
       </div>
@@ -291,10 +303,10 @@ export const DeviceShieldGate: React.FC<DeviceShieldGateProps> = ({
         <div
           className={`rounded-2xl p-3.5 mb-4 border text-xs leading-relaxed ${
             result.kind === 'ok'
-              ? 'bg-[#e6f9f0] border-[#8cdbb8] text-[#0b5239]'
+              ? 'bg-[#e6f7f5] border-[#8cd5cb] text-[#094a43]'
               : result.kind === 'warn'
-                ? 'bg-[#fff7dc] border-[#f2c968] text-[#754903]'
-                : 'bg-[#ffe8eb] border-[#f5aeb6] text-[#8c1320]'
+                ? 'bg-[#fff5d6] border-[#f0c768] text-[#704603]'
+                : 'bg-[#ffecef] border-[#f2acb6] text-[#881320]'
           }`}
         >
           <div>{result.message}</div>
@@ -305,7 +317,10 @@ export const DeviceShieldGate: React.FC<DeviceShieldGateProps> = ({
         type="button"
         onClick={handleVerify}
         disabled={submitting || scanning || !deviceHash || isDone || isBlocked}
-        className="w-full min-h-[48px] rounded-2xl bg-gradient-to-b from-[#e02d3f] to-[#b81627] hover:from-[#eb3b4c] hover:to-[#c91c2e] text-white font-bold text-sm shadow-lg shadow-red-900/20 transition-all active:scale-[0.98] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+        style={{
+          background: 'linear-gradient(180deg, var(--wt-accent) 0%, var(--wt-accent-dark) 100%)',
+        }}
+        className="w-full min-h-[48px] rounded-2xl text-white font-bold text-sm shadow-md transition-transform active:scale-[0.98] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
       >
         {submitting
           ? 'Verifying Device...'

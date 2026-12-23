@@ -43,7 +43,7 @@ function playBellTone(
   frequency: number,
   startOffset: number,
   duration: number,
-  peakGain = 0.08,
+  peakGain = 0.075,
 ): void {
   const now = ctx.currentTime + startOffset;
   const osc = ctx.createOscillator();
@@ -57,12 +57,12 @@ function playBellTone(
   shimmer.frequency.setValueAtTime(frequency * 2, now);
 
   gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.exponentialRampToValueAtTime(peakGain, now + 0.015);
+  gain.gain.exponentialRampToValueAtTime(peakGain, now + 0.014);
   gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
 
   const shimmerGain = ctx.createGain();
-  shimmerGain.gain.setValueAtTime(peakGain * 0.35, now);
-  shimmerGain.gain.exponentialRampToValueAtTime(0.0001, now + duration * 0.7);
+  shimmerGain.gain.setValueAtTime(peakGain * 0.34, now);
+  shimmerGain.gain.exponentialRampToValueAtTime(0.0001, now + duration * 0.72);
 
   osc.connect(gain);
   shimmer.connect(shimmerGain);
@@ -75,41 +75,78 @@ function playBellTone(
   shimmer.stop(now + duration + 0.02);
 }
 
-/** Crisp sleigh-bell cascade played when the player shakes the snow tree. */
+/** Crisp tactile click for compact UI buttons and theme toggles. */
+export function playTapSound(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  try {
+    playBellTone(ctx, 1174.66, 0, 0.09, 0.032);
+  } catch {
+    // ignore audio playback errors
+  }
+}
+
+/** Soft snowy whoosh + sleigh-bell cascade played when shaking the tree. */
 export function playShakeChime(): void {
   const ctx = getAudioContext();
   if (!ctx) return;
   try {
-    const notes = [1046.5, 1318.5, 1567.98, 2093.0]; // C6 E6 G6 C7
+    // Filtered noise whoosh for fresh snow rustle
+    const bufferSize = Math.floor(ctx.sampleRate * 0.28);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize);
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = buffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(900, ctx.currentTime);
+    filter.frequency.exponentialRampToValueAtTime(2600, ctx.currentTime + 0.22);
+    filter.Q.value = 1.6;
+
+    const nGain = ctx.createGain();
+    nGain.gain.setValueAtTime(0.0001, ctx.currentTime);
+    nGain.gain.exponentialRampToValueAtTime(0.075, ctx.currentTime + 0.04);
+    nGain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.28);
+
+    noise.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(ctx.destination);
+    noise.start(ctx.currentTime);
+
+    const notes = [1046.5, 1318.5, 1567.98, 2093.0];
     notes.forEach((freq, idx) => {
-      playBellTone(ctx, freq, idx * 0.055, 0.32, 0.065);
+      playBellTone(ctx, freq, 0.04 + idx * 0.052, 0.34, 0.062);
     });
   } catch {
     // ignore audio playback errors
   }
 }
 
-/** Warm celesta arpeggio played when flipping open a gift box to reveal cash. */
+/** Radiant celesta arpeggio played when a gift box flips open to reveal cash. */
 export function playGiftOpenChime(): void {
   const ctx = getAudioContext();
   if (!ctx) return;
   try {
-    const chord = [523.25, 659.25, 783.99, 1046.5, 1318.5, 1567.98]; // C5 E5 G5 C6 E6 G6
+    const chord = [523.25, 659.25, 783.99, 1046.5, 1318.5, 1567.98];
     chord.forEach((freq, idx) => {
-      playBellTone(ctx, freq, idx * 0.05, 0.48, 0.07);
+      playBellTone(ctx, freq, idx * 0.048, 0.52, 0.072);
     });
   } catch {
     // ignore audio playback errors
   }
 }
 
-/** Bright holiday ding for gift code redemptions, withdrawals, and copy/verify actions. */
+/** Bright holiday ding for gift code redemptions, daily claim, and payouts. */
 export function playSuccessDing(): void {
   const ctx = getAudioContext();
   if (!ctx) return;
   try {
-    playBellTone(ctx, 880, 0, 0.25, 0.06);
-    playBellTone(ctx, 1174.66, 0.07, 0.36, 0.07);
+    playBellTone(ctx, 880, 0, 0.24, 0.055);
+    playBellTone(ctx, 1174.66, 0.065, 0.36, 0.068);
   } catch {
     // ignore audio playback errors
   }

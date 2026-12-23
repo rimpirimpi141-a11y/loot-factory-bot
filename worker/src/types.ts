@@ -143,7 +143,10 @@ export interface BotSettings {
   lb_prize_1: number;
   lb_prize_2: number;
   lb_prize_3: number;
+  lb_prize_4_10: number;
   lb_last_paid_epoch: number;
+  penalty_amount: number;
+  penalty_window_hours: number;
   daily_gift_channel_url: string;
 }
 
@@ -154,6 +157,17 @@ export interface LeaderboardEntry {
   username: string | null;
   referral_count: number;
   prize: number;
+}
+
+export interface ReferralPenaltyRow {
+  id: number;
+  referred_user_id: number;
+  referrer_user_id: number;
+  penalty_amount: number;
+  joined_at: number;
+  left_at: number;
+  channel_id: string | null;
+  created_at: number;
 }
 
 export interface UserRow {
@@ -178,6 +192,7 @@ export interface UserRow {
   shakes_balance: number;
   total_shakes_used: number;
   last_daily_shake_at: number;
+  joined_at: number;
   created_at: number;
   last_seen_at: number;
   updated_at: number;

@@ -27,6 +27,8 @@ declare global {
   }
 }
 
+export type WinterThemeId = 'frost' | 'berry' | 'aurora';
+
 export type VerifyStatusCode =
   | 'verified'
   | 'flagged_clone'
@@ -81,6 +83,17 @@ export interface WithdrawalClient {
   updated_at: number;
 }
 
+export interface ReferralPenaltyClient {
+  id: number;
+  referred_user_id: number;
+  referrer_user_id: number;
+  penalty_amount: number;
+  joined_at: number;
+  left_at: number;
+  channel_id: string | null;
+  created_at: number;
+}
+
 export interface LeaderboardEntryClient {
   rank: number;
   user_id: number;
@@ -93,6 +106,7 @@ export interface LeaderboardEntryClient {
 export interface MiniAppLeaderboard {
   ends_at: number;
   prizes: [number, number, number];
+  prize_4_10: number;
   entries: LeaderboardEntryClient[];
   my_referrals?: number;
 }
@@ -139,10 +153,14 @@ export interface MiniAppState {
     lb_prize_1: number;
     lb_prize_2: number;
     lb_prize_3: number;
+    lb_prize_4_10: number;
+    penalty_amount: number;
+    penalty_window_hours: number;
   };
   leaderboard: MiniAppLeaderboard;
   daily_ready: boolean;
   daily_cooldown_seconds: number;
   recent_shakes: ShakeLogClient[];
   recent_withdrawals: WithdrawalClient[];
+  recent_penalties: ReferralPenaltyClient[];
 }

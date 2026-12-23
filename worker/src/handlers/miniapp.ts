@@ -5,6 +5,7 @@ import {
   ensureUser,
   getActiveForceChannels,
   getOwnerId,
+  getRecentReferralPenalties,
   getRecentShakeLogs,
   getRecentWithdrawals,
   getSettings,
@@ -135,11 +136,12 @@ export async function handlePostMiniAppState(
     const dailyCooldownSeconds = Math.max(0, cooldown - elapsed);
     const dailyReady = dailyCooldownSeconds === 0;
 
-    const [botUsername, recentShakes, recentWithdrawals, leaderboardEntries] = await Promise.all([
+    const [botUsername, recentShakes, recentWithdrawals, recentPenalties, leaderboardEntries] = await Promise.all([
       getBotUsername(env.BOT_TOKEN),
       getRecentShakeLogs(env.DB, userId, 15),
       getRecentWithdrawals(env.DB, userId, 15),
-      getTopReferrers(env.DB, env, 3),
+      getRecentReferralPenalties(env.DB, userId, 15),
+      getTopReferrers(env.DB, env, 10),
     ]);
 
     return jsonWithCors(request, {
@@ -184,16 +186,21 @@ export async function handlePostMiniAppState(
         lb_prize_1: settings.lb_prize_1,
         lb_prize_2: settings.lb_prize_2,
         lb_prize_3: settings.lb_prize_3,
+        lb_prize_4_10: settings.lb_prize_4_10,
+        penalty_amount: settings.penalty_amount,
+        penalty_window_hours: settings.penalty_window_hours,
       },
       leaderboard: {
         ends_at: settings.leaderboard_end_at,
         prizes: [settings.lb_prize_1, settings.lb_prize_2, settings.lb_prize_3],
+        prize_4_10: settings.lb_prize_4_10,
         entries: leaderboardEntries,
       },
       daily_ready: dailyReady,
       daily_cooldown_seconds: dailyCooldownSeconds,
       recent_shakes: recentShakes,
       recent_withdrawals: recentWithdrawals,
+      recent_penalties: recentPenalties,
     });
   } catch (err) {
     console.error('[miniapp-state] error', err instanceof Error ? err.message : String(err));
@@ -682,7 +689,7 @@ export async function handlePostMiniAppLeaderboard(
 
     const [settings, entries, user] = await Promise.all([
       getSettings(env.DB, env),
-      getTopReferrers(env.DB, env, 3),
+      getTopReferrers(env.DB, env, 10),
       getUser(env.DB, auth.userId),
     ]);
 
@@ -690,6 +697,7 @@ export async function handlePostMiniAppLeaderboard(
       ok: true,
       ends_at: settings.leaderboard_end_at,
       prizes: [settings.lb_prize_1, settings.lb_prize_2, settings.lb_prize_3],
+      prize_4_10: settings.lb_prize_4_10,
       entries,
       my_referrals: Number(user?.referral_count ?? 0),
     });

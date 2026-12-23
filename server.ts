@@ -523,19 +523,24 @@ async function startServer() {
         signup_bonus: 0,
         strict_device_mode: true,
         leaderboard_end_at: simLeaderboardEndAt,
-        lb_prize_1: 30,
-        lb_prize_2: 20,
-        lb_prize_3: 10,
+        lb_prize_1: 100,
+        lb_prize_2: 70,
+        lb_prize_3: 50,
+        lb_prize_4_10: 20,
+        penalty_amount: 1,
+        penalty_window_hours: 30,
       },
       leaderboard: {
         ends_at: simLeaderboardEndAt,
-        prizes: [30, 20, 10],
+        prizes: [100, 70, 50],
+        prize_4_10: 20,
         entries: [],
       },
       daily_ready: dailyCooldownSeconds === 0,
       daily_cooldown_seconds: dailyCooldownSeconds,
       recent_shakes: simShakeLogs.filter((l) => l.user_id === userId).slice(0, 15),
       recent_withdrawals: simWithdrawals.filter((w) => w.user_id === userId).slice(0, 15),
+      recent_penalties: [],
     });
   });
 
@@ -744,7 +749,8 @@ async function startServer() {
     res.json({
       ok: true,
       ends_at: simLeaderboardEndAt,
-      prizes: [30, 20, 10],
+      prizes: [100, 70, 50],
+      prize_4_10: 20,
       entries: [],
       my_referrals: user.referral_count,
     });

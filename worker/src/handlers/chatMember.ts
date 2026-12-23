@@ -1,10 +1,11 @@
 import {
+  applyChannelLeavePenalty,
   getActiveForceChannels,
   getDefaultLogsGroupId,
   getSettings,
   setRawSetting,
 } from '../db';
-import { escapeHtml, sendPublicLog } from '../telegram';
+import { escapeHtml, sendMessage, sendPublicLog } from '../telegram';
 import { Env, TelegramChatMemberUpdated } from '../types';
 
 function matchesChannelId(
@@ -131,6 +132,44 @@ export async function handleChatMemberUpdate(
       )
         .bind(memberUserId)
         .run();
+
+      // Apply idempotent 30-hour leave penalty (₹1 deducted once, floored at ₹0)
+      const penalty = await applyChannelLeavePenalty(
+        env.DB,
+        env,
+        memberUserId,
+        chatIdStr
+      );
+      if (penalty.applied && penalty.referrerId) {
+        const amt = Number(penalty.penaltyAmount || 1);
+        const hrs = penalty.hoursSinceJoin ?? 0;
+        const nextBal = Number(penalty.newBalance ?? 0);
+
+        await sendMessage(
+          env.BOT_TOKEN,
+          penalty.referrerId,
+          `⚠️ <b>Referral Leave Penalty (-₹${amt.toFixed(2)})</b>\n\n` +
+            `<blockquote>` +
+            `👤 <b>Referred UID:</b> <code>${memberUserId}</code>\n` +
+            `⏱ <b>Left After:</b> ${hrs}h <i>(within 30h rule)</i>\n` +
+            `💸 <b>Deducted:</b> <b>-₹${amt.toFixed(2)}</b>\n` +
+            `💰 <b>Wallet Balance:</b> ₹${nextBal.toFixed(2)}` +
+            `</blockquote>\n` +
+            `<i>Balance is safely floored at ₹0.00.</i>`
+        );
+
+        await sendPublicLog(
+          env.DB,
+          env,
+          `⚠️ <b>30h Channel Leave Penalty</b>\n` +
+            `<blockquote>` +
+            `👤 <b>Referrer UID:</b> <code>${penalty.referrerId}</code>\n` +
+            `🚪 <b>Referred UID:</b> <code>${memberUserId}</code>\n` +
+            `⏱ <b>Elapsed:</b> ${hrs}h\n` +
+            `💸 <b>Deducted:</b> -₹${amt.toFixed(2)} (New Bal: ₹${nextBal.toFixed(2)})` +
+            `</blockquote>`
+        );
+      }
     } else if (channels.length === 1) {
       // Fast-path sync when there is a single required channel
       await env.DB.prepare(

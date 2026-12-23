@@ -29,7 +29,7 @@ export function buildUserReplyKeyboard(
       { text: '🎟️ Gift Code', style: 'primary' },
     ],
     [
-      { text: '🏆 Top 3 Board', style: 'primary' },
+      { text: '🏆 Top 10 Board', style: 'primary' },
       { text: '💸 Withdraw', style: 'success' },
     ],
     [{ text: '✨ Rules', style: 'primary' }],
@@ -147,9 +147,9 @@ export function formatWelcomeCard(
     `• <b>Every Tree Shake:</b> ₹${settings.min_shake_reward}–₹${settings.max_shake_reward} <i>(₹${settings.min_shake_reward}+ guaranteed!)</i>\n` +
     `• <b>Daily Bonus:</b> +${settings.daily_bonus_shakes} free shake${settings.daily_bonus_shakes === 1 ? '' : 's'}/day\n` +
     `• <b>Per Verified Invite:</b> <b>+${settings.refer_shakes} Shake</b> <i>(shake &amp; claim in Mini App)</i>\n` +
-    `• <b>Top 3 Board Prizes:</b> ₹${settings.lb_prize_1} / ₹${settings.lb_prize_2} / ₹${settings.lb_prize_3}\n` +
+    `• <b>Top 10 Board Prizes:</b> ₹${settings.lb_prize_1} / ₹${settings.lb_prize_2} / ₹${settings.lb_prize_3} / ₹${settings.lb_prize_4_10} (4th–10th)\n` +
     `• <b>Min Withdraw:</b> ₹${settings.min_withdraw} <i>(direct UPI)</i>\n\n` +
-    `<i>Tap any festive button below to shake the tree, grab codes, climb the Top 3 board, or cash out!</i>`
+    `<i>Tap any festive button below to shake the tree, grab codes, climb the Top 10 board, or cash out!</i>`
   );
 }
 
@@ -193,7 +193,8 @@ export function formatReferCard(
     `When a real friend joins via your link, joins our channels &amp; passes Device Shield:\n` +
     `• You earn: <b>+${settings.refer_shakes} Tree ${shakeWord}</b> <i>(shake in the Mini App!)</i>\n` +
     `• Every shake drops <b>₹${settings.min_shake_reward}–₹${settings.max_shake_reward}</b> guaranteed cash\n` +
-    `• Top 3 inviters win <b>₹${settings.lb_prize_1} / ₹${settings.lb_prize_2} / ₹${settings.lb_prize_3}</b>!\n\n` +
+    `• Top 10 inviters win <b>₹${settings.lb_prize_1} / ₹${settings.lb_prize_2} / ₹${settings.lb_prize_3} / ₹${settings.lb_prize_4_10} (4th–10th)</b>!\n` +
+    `• <i>Note: If a referral leaves the channel within ${settings.penalty_window_hours}h, ₹${settings.penalty_amount} is deducted once (floor ₹0).</i>\n\n` +
     `<blockquote>` +
     `🔗 <b>Tap to Copy Your Invite Link:</b>\n` +
     `<code>${escapeHtml(refLink)}</code>\n\n` +
@@ -236,11 +237,11 @@ export function formatLeaderboardCard(
       : '<i>No verified invites yet this season. Be the first on the podium!</i>';
 
   return (
-    `🏆 <b>${escapeHtml(settings.bot_brand_name)} • Top 3 Leaderboard</b>\n\n` +
+    `🏆 <b>${escapeHtml(settings.bot_brand_name)} • Top 10 Leaderboard</b>\n\n` +
     `${timerLine}\n` +
-    `<i>Prizes: 1st ₹${settings.lb_prize_1} · 2nd ₹${settings.lb_prize_2} · 3rd ₹${settings.lb_prize_3}</i>\n\n` +
+    `<i>1st ₹${settings.lb_prize_1} · 2nd ₹${settings.lb_prize_2} · 3rd ₹${settings.lb_prize_3} · 4th–10th ₹${settings.lb_prize_4_10} each</i>\n\n` +
     `<blockquote>${boardLines}</blockquote>\n\n` +
-    `<i>Share your invite link to climb the snowy podium before the countdown hits zero!</i>`
+    `<i>Share your invite link to claim a Top 10 spot before the countdown hits zero!</i>`
   );
 }
 
@@ -326,6 +327,11 @@ export function buildAdminMainInlineKeyboard(): {
         },
       ],
       [
+        {
+          text: '🧹 Hard Reset & Backup',
+          callback_data: 'adm:reset_menu',
+          style: 'danger',
+        },
         {
           text: '✖ Close Panel',
           callback_data: 'adm:close',

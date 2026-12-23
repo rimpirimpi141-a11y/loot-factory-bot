@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS users (
   shakes_balance INTEGER NOT NULL DEFAULT 0,
   total_shakes_used INTEGER NOT NULL DEFAULT 0,
   last_daily_shake_at INTEGER NOT NULL DEFAULT 0,
+  joined_at INTEGER NOT NULL DEFAULT (unixepoch()),
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   last_seen_at INTEGER NOT NULL DEFAULT (unixepoch()),
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
@@ -129,7 +130,18 @@ CREATE TABLE IF NOT EXISTS shake_logs (
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
--- Helpful non-destructive indexes for broadcast cursor, clusters, shakes, leaderboard, and queues
+CREATE TABLE IF NOT EXISTS referral_penalties (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  referred_user_id INTEGER NOT NULL UNIQUE,
+  referrer_user_id INTEGER NOT NULL,
+  penalty_amount REAL NOT NULL DEFAULT 1,
+  joined_at INTEGER NOT NULL,
+  left_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  channel_id TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Helpful non-destructive indexes for broadcast cursor, clusters, shakes, leaderboard, penalties, and queues
 CREATE INDEX IF NOT EXISTS idx_users_banned_id ON users (is_banned, user_id);
 CREATE INDEX IF NOT EXISTS idx_users_device_hash ON users (device_hash);
 CREATE INDEX IF NOT EXISTS idx_users_referrals ON users (referral_count DESC, updated_at ASC);
@@ -138,6 +150,7 @@ CREATE INDEX IF NOT EXISTS idx_devices_cluster ON devices (account_count, last_s
 CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs (status, id);
 CREATE INDEX IF NOT EXISTS idx_shake_logs_user_id ON shake_logs (user_id, id);
 CREATE INDEX IF NOT EXISTS idx_gift_code_claims_user ON gift_code_claims (code, user_id);
+CREATE INDEX IF NOT EXISTS idx_referral_penalties_referrer ON referral_penalties (referrer_user_id, id);
 
 -- Safe seed defaults (INSERT OR IGNORE never overwrites live production config)
 INSERT OR IGNORE INTO settings (key, value) VALUES
@@ -154,10 +167,13 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
   ('bot_brand_name', 'Santa''s Snow Vault'),
   ('season_epoch', '1'),
   ('leaderboard_end_at', '0'),
-  ('lb_prize_1', '30'),
-  ('lb_prize_2', '20'),
-  ('lb_prize_3', '10'),
+  ('lb_prize_1', '100'),
+  ('lb_prize_2', '70'),
+  ('lb_prize_3', '50'),
+  ('lb_prize_4_10', '20'),
   ('lb_last_paid_epoch', '0'),
+  ('penalty_amount', '1'),
+  ('penalty_window_hours', '30'),
   ('daily_gift_channel_url', 'https://t.me/smartmoneyboost2'),
   ('maintenance', '0'),
   ('verify_required', '1'),
